@@ -1,0 +1,100 @@
+[
+  {
+    "name": "main32",
+    "resource": 101,
+    "bytes": 1312768,
+    "sha256": "adb41b1bf76a5d4dac6bc750c37536fa00a1da968cdf88a1621be5fec2bc9520",
+    "machine": "0x14c"
+  },
+  {
+    "name": "adapter32",
+    "resource": 102,
+    "bytes": 73728,
+    "sha256": "1e7424d9aa3572e4846e95f2da3353d68933d693754b9e0dca6813a4ca6e4bd9",
+    "machine": "0x14c"
+  },
+  {
+    "name": "onlineid32",
+    "resource": 103,
+    "bytes": 591360,
+    "sha256": "5f523c85a24b7862df8123675b90171171d945c725badfd63ccc872ea00f007d",
+    "machine": "0x14c"
+  },
+  {
+    "name": "main64",
+    "resource": 201,
+    "bytes": 1778688,
+    "sha256": "8bd6783c46cdc323baa5b59060fa32799e15b35636132c46c3239b0b5ad94057",
+    "machine": "0x8664"
+  },
+  {
+    "name": "adapter64",
+    "resource": 202,
+    "bytes": 139776,
+    "sha256": "3fe5a20b9f356eab3a70aec763b718f60554dddf1a57f1360c3a9e8248e22831",
+    "machine": "0x8664"
+  },
+  {
+    "name": "worker64",
+    "resource": 203,
+    "bytes": 37376,
+    "sha256": "e7d14384d1772e7d871d606e4873782980eaf588679f16d858f297b33e1636e4",
+    "machine": "0x8664"
+  },
+  {
+    "name": "onlineid64",
+    "resource": 204,
+    "bytes": 761856,
+    "sha256": "096818bcd37b501ecbc791e3a6b996cc4055bed14fc572c735eef3da927bbd12",
+    "machine": "0x8664"
+  },
+  {
+    "name": "original32",
+    "resource": 301,
+    "bytes": 1245184,
+    "sha256": "25ce0fd799c3f32063e617bb1a16cae03dae21b61a34988805ee621ee2f7a3c0",
+    "machine": "0x14c"
+  },
+  {
+    "name": "original64",
+    "resource": 401,
+    "bytes": 1639936,
+    "sha256": "d702602f278aa7b2a270c867f9ff673950351f15b82cd860fd208a30706b281e",
+    "machine": "0x8664"
+  },
+  {
+    "name": "onlineidOriginal32",
+    "resource": 302,
+    "bytes": 589824,
+    "sha256": "7e5753905abac8731d08b3e743fdcf95e01be246bd32c9934a3eea0aa281b4a6",
+    "machine": "0x14c"
+  },
+  {
+    "name": "onlineidOriginal64",
+    "resource": 402,
+    "bytes": 740352,
+    "sha256": "65011bba3f778f28abf9d9afe33489ee9d5546e68acafc7d871688e2d2f973f7",
+    "machine": "0x8664"
+  },
+  {
+    "name": "configFallback",
+    "resource": 501,
+    "bytes": 18432,
+    "sha256": "2da2940119c0ec34469308b15ba4ffc19263c33a589f17eb87fef8ce9b738b8b",
+    "machine": "0x14c"
+  },
+  {
+    "name": "configSigned",
+    "resource": 502,
+    "bytes": 27016,
+    "sha256": "b1eab91db2cb293c153d0cb5ebf1ac3a9d50ac75d050403e8b9e1ec68881bd5f",
+    "machine": "0x14c"
+  },
+  {
+    "name": "signinComponent",
+    "resource": 601,
+    "bytes": 11776,
+    "sha256": "c689274a2799fe3d724db67d40ebcf106cdbb26c48aa3887a65e9591876cab5a",
+    "machine": "0x14c"
+  }
+]
