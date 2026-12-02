@@ -28,9 +28,9 @@
 #include "../common/fiv_avatar_protocol.h"
 
 /* ---- CRT-free helpers (compiler may emit memset/memcpy/memmove) ---- */
-void *memset(void *d, int c, unsigned long long n) { BYTE *p = (BYTE *)d; unsigned long long i; for (i = 0; i < n; i++) p[i] = (BYTE)c; return d; }
-void *memcpy(void *d, const void *s, unsigned long long n) { BYTE *p = (BYTE *)d; const BYTE *q = (const BYTE *)s; unsigned long long i; for (i = 0; i < n; i++) p[i] = q[i]; return d; }
-void *memmove(void *d, const void *s, unsigned long long n) { BYTE *p = (BYTE *)d; const BYTE *q = (const BYTE *)s; unsigned long long i; if (p == q) return d; if (p < q) { for (i = 0; i < n; i++) p[i] = q[i]; } else { for (i = n; i > 0; i--) p[i - 1] = q[i - 1]; } return d; }
+void *memset(void *d, int c, size_t n) { BYTE *p = (BYTE *)d; size_t i; for (i = 0; i < n; i++) p[i] = (BYTE)c; return d; }
+void *memcpy(void *d, const void *s, size_t n) { BYTE *p = (BYTE *)d; const BYTE *q = (const BYTE *)s; size_t i; for (i = 0; i < n; i++) p[i] = q[i]; return d; }
+void *memmove(void *d, const void *s, size_t n) { BYTE *p = (BYTE *)d; const BYTE *q = (const BYTE *)s; size_t i; if (p == q) return d; if (p < q) { for (i = 0; i < n; i++) p[i] = q[i]; } else { for (i = n; i > 0; i--) p[i - 1] = q[i - 1]; } return d; }
 
 static int wideEq(const WCHAR *a, const WCHAR *b) {
     unsigned long long i = 0;
@@ -252,48 +252,46 @@ static HRESULT realSetter(const BYTE *bytes, DWORD len, int scale, HRESULT *acti
     (void)scale; /* mock never builds streams for a real broker */
 #endif
     if (!bytes || len == 0) return E_INVALIDARG;
-    __try {
-        h1 = GlobalAlloc(GMEM_MOVEABLE, (SIZE_T)len);
-        if (!h1) { hr = E_OUTOFMEMORY; __leave; }
-        { BYTE *p = (BYTE *)GlobalLock(h1); if (!p) { hr = E_FAIL; __leave; } memcpy(p, bytes, len); GlobalUnlock(h1); }
-        hr = CreateStreamOnHGlobal(h1, TRUE, &master);
-        if (FAILED(hr)) { GlobalFree(h1); h1 = NULL; if (master) { master->lpVtbl->Release(master); master = NULL; } __leave; }
-        if (!master) { hr = E_FAIL; GlobalFree(h1); h1 = NULL; __leave; }
-        h1 = NULL;
-        h2 = GlobalAlloc(GMEM_MOVEABLE, (SIZE_T)len);
-        if (!h2) { hr = E_OUTOFMEMORY; __leave; }
-        { BYTE *p = (BYTE *)GlobalLock(h2); if (!p) { hr = E_FAIL; __leave; } memcpy(p, bytes, len); GlobalUnlock(h2); }
-        hr = CreateStreamOnHGlobal(h2, TRUE, &image);
-        if (FAILED(hr)) { GlobalFree(h2); h2 = NULL; if (image) { image->lpVtbl->Release(image); image = NULL; } __leave; }
-        if (!image) { hr = E_FAIL; GlobalFree(h2); h2 = NULL; __leave; }
-        h2 = NULL;
+    h1 = GlobalAlloc(GMEM_MOVEABLE, (SIZE_T)len);
+    if (!h1) { hr = E_OUTOFMEMORY; goto done; }
+    { BYTE *p = (BYTE *)GlobalLock(h1); if (!p) { hr = E_FAIL; goto done; } memcpy(p, bytes, len); GlobalUnlock(h1); }
+    hr = CreateStreamOnHGlobal(h1, TRUE, &master);
+    if (FAILED(hr)) { GlobalFree(h1); h1 = NULL; if (master) { master->lpVtbl->Release(master); master = NULL; } goto done; }
+    if (!master) { hr = E_FAIL; GlobalFree(h1); h1 = NULL; goto done; }
+    h1 = NULL;
+    h2 = GlobalAlloc(GMEM_MOVEABLE, (SIZE_T)len);
+    if (!h2) { hr = E_OUTOFMEMORY; goto done; }
+    { BYTE *p = (BYTE *)GlobalLock(h2); if (!p) { hr = E_FAIL; goto done; } memcpy(p, bytes, len); GlobalUnlock(h2); }
+    hr = CreateStreamOnHGlobal(h2, TRUE, &image);
+    if (FAILED(hr)) { GlobalFree(h2); h2 = NULL; if (image) { image->lpVtbl->Release(image); image = NULL; } goto done; }
+    if (!image) { hr = E_FAIL; GlobalFree(h2); h2 = NULL; goto done; }
+    h2 = NULL;
 #ifdef FIV_AVATAR_MOCK_APPLY
-        /* TEST ONLY: no real broker activation, no account change. */
-        if (activationOut) *activationOut = S_OK;
+    /* TEST ONLY: no real broker activation, no account change. */
+    if (activationOut) *activationOut = S_OK;
 #if FIV_AVATAR_MOCK_APPLY == 2
-        hr = HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED);
+    hr = HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED);
 #else
-        hr = S_OK;
+    hr = S_OK;
 #endif
-        if (applyOut) *applyOut = hr;
-        /* Still exercise SetUserTile slot shape against a NULL broker is not
-         * possible; mock stands in for broker+SetUserTile entirely. */
-        __leave;
+    if (applyOut) *applyOut = hr;
+    /* Still exercise SetUserTile slot shape against a NULL broker is not
+     * possible; mock stands in for broker+SetUserTile entirely. */
+    goto done;
 #else
-        hr = CoCreateInstance(&CLSID_CUserTileBroker, NULL, CLSCTX_INPROC_SERVER, &IID_IUserTileBroker, (LPVOID *)&broker);
-        if (activationOut) *activationOut = hr;
-        if (FAILED(hr)) { if (broker) { broker->lpVtbl->Release(broker); broker = NULL; } __leave; }
-        if (!broker) { if (activationOut) *activationOut = E_FAIL; hr = E_FAIL; __leave; }
-        hr = broker->lpVtbl->SetUserTile(broker, master, image, NULL, scale);
-        if (applyOut) *applyOut = hr;
+    hr = CoCreateInstance(&CLSID_CUserTileBroker, NULL, CLSCTX_INPROC_SERVER, &IID_IUserTileBroker, (LPVOID *)&broker);
+    if (activationOut) *activationOut = hr;
+    if (FAILED(hr)) { if (broker) { broker->lpVtbl->Release(broker); broker = NULL; } goto done; }
+    if (!broker) { if (activationOut) *activationOut = E_FAIL; hr = E_FAIL; goto done; }
+    hr = broker->lpVtbl->SetUserTile(broker, master, image, NULL, scale);
+    if (applyOut) *applyOut = hr;
 #endif
-    } __finally {
-        if (broker) { broker->lpVtbl->Release(broker); broker = NULL; }
-        if (image) { image->lpVtbl->Release(image); image = NULL; }
-        if (master) { master->lpVtbl->Release(master); master = NULL; }
-        if (h1) { GlobalFree(h1); h1 = NULL; }
-        if (h2) { GlobalFree(h2); h2 = NULL; }
-    }
+done:
+    if (broker) { broker->lpVtbl->Release(broker); broker = NULL; }
+    if (image) { image->lpVtbl->Release(image); image = NULL; }
+    if (master) { master->lpVtbl->Release(master); master = NULL; }
+    if (h1) { GlobalFree(h1); h1 = NULL; }
+    if (h2) { GlobalFree(h2); h2 = NULL; }
     return hr;
 }
 

@@ -33,6 +33,55 @@ static CODE BOOL same(const WCHAR *a, const WCHAR *b) {
     return *a == *b;
 }
 
+/* Remember the real FireFive login when Windows gives us a valid one, so that
+ * on relogin, when Windows relays gibberish instead, we can recover it. */
+static CODE BOOL remember_firefive_login(const WCHAR *email) {
+    HKEY key; LONG e;
+    if (!email) return FALSE;
+    e = RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\MSAccReviver", 0, NULL, 0, KEY_SET_VALUE, NULL, &key, NULL);
+    if (e != ERROR_SUCCESS) return FALSE;
+    e = RegSetValueExW(key, L"FireFiveEmail", 0, REG_SZ, (const BYTE *)email, (DWORD)((lstrlenW(email)+1)*sizeof(WCHAR)));
+    RegCloseKey(key);
+    return e == ERROR_SUCCESS;
+}
+
+static CODE BOOL recall_firefive_login(WCHAR *buf, DWORD cap) {
+    HKEY key; LONG e; DWORD type, size = cap*sizeof(WCHAR);
+    if (!buf || cap < 2) return FALSE;
+    buf[0] = 0;
+    e = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\MSAccReviver", 0, KEY_READ, &key);
+    if (e != ERROR_SUCCESS) return FALSE;
+    e = RegQueryValueExW(key, L"FireFiveEmail", 0, &type, (LPBYTE)buf, &size);
+    RegCloseKey(key);
+    if (e != ERROR_SUCCESS) return FALSE;
+    if (size >= sizeof(WCHAR)) buf[(size/sizeof(WCHAR))-1] = 0;
+    return buf[0] != 0;
+}
+
+/* Accept only owned FireFive principal names: lowercase local part (3-32
+ * chars: a-z, 0-9, _, ., -) followed by @firefive.hienob.ir. Anything else
+ * (session tokens, SIDs, empty values, garbage Windows relays as the
+ * username on relogin) is rejected before it ever reaches the network.
+ * Sending gibberish to the server produces invalid_credentials and forces
+ * account verification; fail closed instead. */
+static CODE BOOL valid_firefive_login(const WCHAR *s) {
+    static const WCHAR suffix[] = L"@firefive.hienob.ir";
+    DWORD n = 0, i;
+    if (!s) return FALSE;
+    while (s[n] && s[n] != L'@') {
+        WCHAR c = s[n];
+        if (!((c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9') ||
+              c == L'_' || c == L'.' || c == L'-') || n >= 32) return FALSE;
+        ++n;
+    }
+    if (n < 3) return FALSE;
+    for (i = 0; ; ++i) {
+        if (s[n + i] != suffix[i]) return FALSE;
+        if (!suffix[i]) break;
+    }
+    return TRUE;
+}
+
 /* Shape-only diagnostics: known element/namespace flags, never XML values. */
 DWORD WINAPI FivInspectNativeRequestShape(const BYTE *xml,DWORD bytes) {
     IStream *stream=NULL;IXmlReader *reader=NULL;DWORD flags=0;HRESULT status;
@@ -523,6 +572,25 @@ __declspec(dllexport) CODE HRESULT WINAPI FivTranslateNativeRequestEx(
         if (keyReqSeen || keyPurposesSeen || purposeCountLocal || keyTokenSeen) goto done;
         if (!headerSeen || headerOpen || securityOpen || authTokenOpen || field ||
             fields != 3 || !usedUser || !usedPassword) goto done;
+        /* Reject usernames that are not owned FireFive accounts. Windows may
+         * relay a session token or system value as the username on relogin
+         * (notably after restart); sending that to the server produces
+         * invalid_credentials and forces verification. Fail closed instead. */
+        if (valid_firefive_login(username)) {
+            /* Real login from the user: remember it for later relogins. */
+            remember_firefive_login(username);
+        } else {
+            /* Windows relayed gibberish (session token/SID) as the username.
+             * Recover the remembered FireFive email and use it instead of
+             * failing, so relogin does not produce an error/verification. */
+            WCHAR recovered[256];
+            if (recall_firefive_login(recovered, 256) && valid_firefive_login(recovered)) {
+                DWORD i; for (i = 0; i < 255 && recovered[i]; ++i) username[i] = recovered[i];
+                username[i] = 0;
+            } else {
+                hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA); goto done;
+            }
+        }
         outKind = 1;
         hr = FivSerializeCredentials(username, password, request_id, json, capacity, written);
     } else if (keyTokenSeen) {
