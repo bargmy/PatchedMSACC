@@ -86,6 +86,6 @@ If the installer instead reports **Could not read the backup records**, inspect 
 | --- | --- |
 | A fresh one-hour token is rejected | Compare the issuer and client clocks. The decoder allows up to 120 seconds of client clock skew at issuance and still rejects expired tokens. |
 | The account service reports `0x80048883` after a configuration edit | Compare the installed configuration with the version-matched signed original. The installer recognizes a specific older edit and restores the corresponding signed file. |
-| A reinstall spends a long time in backup | Check whether the installed files already match the expected payload. Version 0.4.0 verifies current files before taking another recovery snapshot. New backups are hashed during the copy and verified afterward. |
+| A reinstall spends a long time in backup | Check whether the installed files already match the expected payload. Version 0.4.1 verifies current files before taking another recovery snapshot. New backups are hashed during the copy and verified afterward. |
 
 Installer fixtures exercise install, revert, and recovery with mocked service control. A live Windows 8.1 check is needed to verify sign-in end to end.

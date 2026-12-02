@@ -8,8 +8,8 @@ using System.Security.Principal;
 using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
 using System.Reflection;
-[assembly:AssemblyVersion("0.4.0.0")]
-[assembly:AssemblyFileVersion("0.4.0.0")]
+[assembly:AssemblyVersion("0.4.1.0")]
+[assembly:AssemblyFileVersion("0.4.1.0")]
 
 namespace FireFive {
     // Loaded from the installer's verified embedded resource into memory.
@@ -112,7 +112,7 @@ namespace FireFive {
                         if(!ended)throw new InvalidDataException();Ascii(body,"\"}}");
                         ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12;
                         HttpWebRequest request=(HttpWebRequest)WebRequest.Create("https://firefive.hienob.ir/fip/v1/rpc");
-                        request.Method="POST";request.ContentType="application/json; charset=utf-8";request.Accept="application/json";request.UserAgent="FireFive/0.4.0";
+                        request.Method="POST";request.ContentType="application/json; charset=utf-8";request.Accept="application/json";request.UserAgent="FireFive/0.4.1";
                         request.Headers["X-FireFive-Version"]="1";request.Headers["X-FireFive-Request-Id"]=id;
                         request.Timeout=25000;request.ReadWriteTimeout=25000;request.AllowAutoRedirect=false;request.ContentLength=body.Length;
                         using(Stream output=request.GetRequestStream())output.Write(body.GetBuffer(),0,(int)body.Length);
