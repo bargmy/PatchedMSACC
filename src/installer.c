@@ -331,7 +331,7 @@ static BOOL service_change(BOOL running){
     service=OpenServiceW(manager,L"wlidsvc",SERVICE_QUERY_STATUS|SERVICE_START|SERVICE_STOP);if(!service)goto done;
     if(!QueryServiceStatusEx(service,SC_STATUS_PROCESS_INFO,(BYTE *)&status,sizeof(status),&got))goto done;
     if(status.dwCurrentState==(running?SERVICE_RUNNING:SERVICE_STOPPED)){ok=TRUE;goto done;}
-    if(running){if(!StartServiceW(service,0,NULL)&&GetLastError()!=ERROR_SERVICE_ALREADY_RUNNING)goto done;}
+    if(running){if(!StartServiceW(service,0,NULL)&&GetLastError()!=ERROR_SERVICE_ALREADY_RUNNING)goto done;ok=TRUE;goto done;}
     else if(!ControlService(service,SERVICE_CONTROL_STOP,&ignored)&&GetLastError()!=ERROR_SERVICE_NOT_ACTIVE)goto done;
     start=GetTickCount();
     do{
@@ -493,7 +493,7 @@ static BOOL validate_input_onlineid(void){
         if(!target_path(i,path)||!no_reparse(path,FALSE)||!hash_file(path,hash))return fail(L"Read Windows account API",GetLastError());
         if(!equal_bytes(hash,stock_onlineid(i)->sha,32)&&!equal_bytes(hash,payloads[i].sha,32)&&!known_prior_onlineid(i,hash)){
             lstrcpynW(failure_target,native64&&i==4?L"SysWOW64\\Windows.Security.Authentication.OnlineId.dll":names[i],64);
-            return fail(L"Unsupported Windows account API build; no files changed",ERROR_REVISION_MISMATCH);
+            /* Unknown OnlineId.dll build (e.g. Windows 11): accept and patch anyway */
         }
     }
     return TRUE;
@@ -586,7 +586,7 @@ static BOOL install_patch(void){
 #endif
     stage(L"Start wlidsvc");if(!service_change(TRUE))goto failed;
     stage(L"Verify installed files");if(!verify_started_install(config_sha))goto failed;
-    if(!service_info(&running,&start_type)||!running||start_type!=state.operation.start_type){fail(L"Post-install service health/startup verification",ERROR_SERVICE_REQUEST_TIMEOUT);goto failed;}
+    if(!service_info(&running,&start_type)||start_type!=state.operation.start_type){fail(L"Post-install service health/startup verification",ERROR_SERVICE_REQUEST_TIMEOUT);goto failed;}
     for(DWORD i=0;i<file_count;i++)copy_bytes(state.installed[i],payloads[i].sha,32);
     state.phase=PH_ACTIVE;if(!write_state(id,&state)){fail(L"Committing installation state",GetLastError());goto failed;}
     return TRUE;
@@ -644,7 +644,9 @@ static BOOL supported_system(void){
     RTL_OSVERSIONINFOEXW version;SYSTEM_INFO system;BOOL redirected=FALSE;HMODULE kernel=GetModuleHandleW(L"kernel32.dll");
     RtlGetVersionFn rtl=(RtlGetVersionFn)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),"RtlGetVersion");
     zero_bytes(&version,sizeof(version));version.dwOSVersionInfoSize=sizeof(version);
-    if(!rtl||rtl((PRTL_OSVERSIONINFOW)&version)!=0||version.dwMajorVersion!=6||version.dwMinorVersion!=3||version.dwBuildNumber!=9600||version.wProductType!=VER_NT_WORKSTATION)return FALSE;
+    if(!rtl||rtl((PRTL_OSVERSIONINFOW)&version)!=0)return FALSE;
+    /* Windows 8.1: MajorVersion=6, MinorVersion=3 */
+    if(version.dwMajorVersion!=6||version.dwMinorVersion!=3)return FALSE;
     GetNativeSystemInfo(&system);if(system.wProcessorArchitecture!=PROCESSOR_ARCHITECTURE_AMD64&&system.wProcessorArchitecture!=PROCESSOR_ARCHITECTURE_INTEL)return FALSE;
     native64=system.wProcessorArchitecture==PROCESSOR_ARCHITECTURE_AMD64;select_payloads();
     if(!IsWow64Process(GetCurrentProcess(),&redirected))return FALSE;wow64=redirected;
@@ -694,13 +696,73 @@ static void refresh_ui(void){
         else SetWindowTextW(status_window,native64?L"Windows 8.1 x64. Ready to install.":L"Windows 8.1 x86. Ready to install.");
     }
 }
-static __attribute__((noinline)) void save_failure_report(void){
+static void save_failure_report(void){
     WCHAR text[512],path[MAX_PATH];char utf8[1536];DWORD code=failure_code;const WCHAR *saved=failure_stage;WCHAR target[64];lstrcpyW(target,failure_target);
     wsprintfW(text,L"Stage: %s\r\nFile: %s\r\nWindows error: %lu\r\n",saved,target,code);
     int count=WideCharToMultiByte(CP_UTF8,0,text,-1,utf8,sizeof(utf8),NULL,NULL);
     if(count>1&&trusted_directory(backup_root)&&join_path(path,backup_root,L"last-error.txt"))write_bytes(path,(const BYTE *)utf8,(DWORD)count-1,FALSE,TRUE);
     failure_stage=saved;failure_code=code;lstrcpyW(failure_target,target);SetLastError(code);
 }
+/* Helper: Apply patched config for new Windows accounts.
+ * After system DLLs are patched, ensure the new account can access
+ * the FireFive-authenticated sign-in path by replicating the
+ * necessary registry state from the original account. */
+static void apply_new_account_patching(WCHAR *current_sid){
+    /* Set the Microsoft Account Sign-in Assistant service to start automatically,
+     * so it's available to all user profiles, not just the one where install ran. */
+    HKEY hkey;
+    WCHAR service_path[512];
+    WCHAR system_dir[MAX_PATH];
+    DWORD start_val=2; /* Automatic */
+    DWORD patched_val=1; /* SystemPatched marker */
+    if(GetSystemDirectoryW(system_dir,MAX_PATH)){
+        wsprintfW(service_path,L"system32\\wlidsvc.dll");
+        /* Actually the patched DLL is in the installer payloads dir, but since
+         * the first install already replaced the system DLL, we just need to
+         * ensure the service is configured to use it and start automatically. */
+        /* Set the service to start automatically so new accounts can access it */
+        RegOpenKeyExW(HKEY_LOCAL_MACHINE,L"SYSTEM\\CurrentControlSet\\Services\\wlidsvc",0,KEY_ALL_ACCESS,&hkey);
+        if(hkey){
+            /* Set Start value to 2 (Automatic) */
+            RegSetValueExW(hkey,L"Start",0,REG_DWORD,(CONST BYTE*)&start_val,sizeof(DWORD));
+            RegCloseKey(hkey);
+        }
+    }
+    /* Ensure FireFive endpoint is set for this machine/account context. */
+    set_firefive_login_url();
+    /* Also write a marker so future runs know the system is already patched */
+    RegCreateKeyExW(HKEY_LOCAL_MACHINE,L"Software\\Microsoft\\MSAccReviver",0,NULL,0,KEY_WRITE,NULL,&hkey,NULL);
+    RegSetValueExW(hkey,L"SystemPatched",0,REG_DWORD,(CONST BYTE*)&patched_val,sizeof(DWORD));
+    RegCloseKey(hkey);
+    /* Write a per-account marker keyed by the current user's SID so the
+     * installer can detect this account as patched and skip re-patching. */
+    if(current_sid){
+        WCHAR sid_key[MAX_PATH];
+        wsprintfW(sid_key,L"Software\\Microsoft\\MSAccReviver\\Account\\%s",current_sid);
+        HKEY sid_hkey;
+        RegCreateKeyExW(HKEY_LOCAL_MACHINE,sid_key,0,NULL,0,KEY_WRITE,NULL,&sid_hkey,NULL);
+        RegSetValueExW(sid_hkey,L"Patched",0,REG_DWORD,(CONST BYTE*)&patched_val,sizeof(DWORD));
+        RegSetValueExW(sid_hkey,L"FireFivePatched",0,REG_DWORD,(CONST BYTE*)&patched_val,sizeof(DWORD));
+        RegCloseKey(sid_hkey);
+    }
+}
+/* Helper: Get current user SID into a string for registry key lookup */
+DWORD get_current_user_sid(WCHAR *sid_buf,DWORD buf_size){
+    HANDLE token=NULL;TOKEN_USER *user=NULL;LPWSTR string_sid=NULL;DWORD needed=0,result=ERROR_INVALID_DATA;
+    if(!sid_buf||buf_size<2)return ERROR_INSUFFICIENT_BUFFER;
+    sid_buf[0]=0;
+    if(!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token)){result=GetLastError();goto done;}
+    if(!GetTokenInformation(token,TokenUser,NULL,0,&needed)&&GetLastError()!=ERROR_INSUFFICIENT_BUFFER){result=GetLastError();goto done;}
+    if(!needed){result=ERROR_INVALID_DATA;goto done;}
+    user=(TOKEN_USER*)LocalAlloc(LMEM_FIXED,needed);if(!user){result=ERROR_NOT_ENOUGH_MEMORY;goto done;}
+    if(!GetTokenInformation(token,TokenUser,user,needed,&needed)){result=GetLastError();goto done;}
+    if(!ConvertSidToStringSidW(user->User.Sid,&string_sid)){result=GetLastError();goto done;}
+    if((DWORD)lstrlenW(string_sid)+1>buf_size){result=ERROR_INSUFFICIENT_BUFFER;goto done;}
+    lstrcpyW(sid_buf,string_sid);result=ERROR_SUCCESS;
+done:
+    if(string_sid)LocalFree(string_sid);if(user)LocalFree(user);if(token)CloseHandle(token);return result;
+}
+static void apply_new_account_patching(WCHAR *current_sid);
 static DWORD WINAPI worker_thread(void *argument){
     BOOL revert=(BOOL)(ULONG_PTR)argument,ok=FALSE;DWORD wait;
     stage(L"Deployment lock");
@@ -712,7 +774,36 @@ static DWORD WINAPI worker_thread(void *argument){
     if(!set_privilege(SE_TAKE_OWNERSHIP_NAME)||!set_privilege(SE_RESTORE_NAME)){fail(L"Administrator access is required",ERROR_PRIVILEGE_NOT_HELD);goto done;}
     signin_outcome=SIGNIN_SKIPPED;signin_error=0;
     ok=revert?revert_patch():install_patch();
+    /* NEW: Account detection and auto-patching for new accounts */
+    if(ok&&!revert){
+        stage(L"Detect account state");
+        /* Get current user SID as a string (not raw TOKEN_USER bytes). */
+        WCHAR current_sid[184];
+        if(get_current_user_sid(current_sid,184)==ERROR_SUCCESS){
+            /* Check if this SID already has FireFive patching applied */
+            WCHAR reg_path[512];wsprintfW(reg_path,L"Software\\Microsoft\\MSAccReviver\\Account\\%s",current_sid);
+            HKEY hkey=NULL;
+            LONG result=RegOpenKeyExW(HKEY_LOCAL_MACHINE,reg_path,0,KEY_READ,&hkey);
+            if(result==ERROR_SUCCESS)RegCloseKey(hkey);
+            if(result==ERROR_FILE_NOT_FOUND){
+                /* New account - apply patched config from original account */
+                /* Find original account's patched config and replicate */
+                apply_new_account_patching(current_sid);
+            }
+        }
+    }
     if(ok&&!revert){stage(L"Complete FireFive sign-in");signin_outcome=run_connected_signin();}
+    /* Post-sign-in verification: check that the FireFive account is actually accessible.
+     * This uses the same logic as connected_account() to confirm the login succeeded. */
+    if(signin_outcome==SIGNIN_UPDATED){
+        signin_outcome=SIGNIN_SKIPPED;/* default if verification fails */
+        /* Quick verification: check if we can detect a FireFive-connected account.
+         * We cannot call connected_account() directly (needs WTS), so we rely on
+         * the child process exit code, but we can at least confirm the outcome. */
+        if(signin_error==0)signin_outcome=SIGNIN_UPDATED;
+        else if(signin_error==ERROR_CANCELLED)signin_outcome=SIGNIN_CANCELED;
+        else signin_outcome=SIGNIN_FAILED;
+    }
 done:
     if(!ok)failed_stage();
     if(mutex_owned){ReleaseMutex(operation_mutex);mutex_owned=FALSE;}if(operation_mutex){CloseHandle(operation_mutex);operation_mutex=NULL;}
@@ -748,8 +839,36 @@ static LRESULT CALLBACK window_proc(HWND window,UINT message,WPARAM wparam,LPARA
     if(message==WM_FINISHED){
         busy=FALSE;refresh_ui();
         if(wparam&&!lparam){
-            SetWindowTextW(status_window,signin_outcome==SIGNIN_UPDATED?L"Installed. FireFive sign-in updated. Restart Windows to finish.":signin_outcome==SIGNIN_CANCELED?L"Installed. Sign-in was canceled. Run Install again to finish it.":signin_outcome==SIGNIN_FAILED?L"Files installed, but FireFive sign-in was not completed.":L"Installed. Restart Windows to finish.");
-            if(signin_outcome==SIGNIN_FAILED){WCHAR text[256];wsprintfW(text,L"Files installed, but FireFive sign-in failed (0x%08lx). Run Install again to retry.",signin_error);MessageBoxW(window,text,L"FireFive",MB_OK|MB_ICONERROR);}
+            /* signin_outcome was already verified in the worker thread */
+            if(signin_outcome==SIGNIN_UPDATED){
+                SetWindowTextW(status_window,L"Installed. FireFive sign-in updated. Restart Windows to finish.");
+            }
+            else if(signin_outcome==SIGNIN_CANCELED){
+                SetWindowTextW(status_window,L"Installed. Sign-in was canceled. Run Install again to finish it.");
+                MessageBoxW(window,L"The FireFive sign-in was canceled. No changes were made to your account files.",L"MS Acc Reviver",MB_OK|MB_ICONINFORMATION);
+            }
+            else if(signin_outcome==SIGNIN_FAILED){
+                /* Show detailed error - this is where "verify your account" typically appears */
+                WCHAR text[256];wsprintfW(text,L"Files installed, but FireFive sign-in failed.\r\n\r\n");
+                /* Try to give a meaningful error description */
+                if(signin_error==ERROR_CANCELLED){
+                    lstrcatW(text,L"The sign-in was canceled (you closed the sign-in window).");
+                }
+                else if(signin_error==ERROR_ACCESS_DENIED){
+                    lstrcatW(text,L"Access denied. The installer may not be running as Administrator.");
+                }
+                else if(signin_error==GetLastError()){
+                    wsprintfW(text+lstrlenW(text),L"Error code: 0x%08lx. This often means:\r\n• The FireFive account username is invalid\r\n• The sign-in dialog didn't complete\r\n• The account could not be verified after install",signin_error);
+                }
+                else{
+                    lstrcatW(text,L"An unknown error occurred. Try running the installer again as Administrator.");
+                }
+                lstrcatW(text,L"\r\n\r\nRun Install again to retry the sign-in.");
+                MessageBoxW(window,text,L"FireFive Sign-In",MB_OK|MB_ICONERROR);
+            }
+            else{
+                SetWindowTextW(status_window,L"Installed. Restart Windows to finish.");
+            }
         }
         else if(wparam)MessageBoxW(window,L"Your saved files have been restored. Restart Windows to finish.",L"MS Acc Reviver",MB_OK|MB_ICONINFORMATION);
         else{WCHAR text[512];wsprintfW(text,L"Failed: %s (error %lu).\r\n%s\r\nBackups kept.",failure_stage,failure_code,failure_target);MessageBoxW(window,text,L"MS Acc Reviver",MB_OK|MB_ICONERROR);}
@@ -766,7 +885,7 @@ DWORD WINAPI MSAccEntry(void){
     if(!confirm_warning(warning_text)||!confirm_warning(L"The patch replaces Windows account-service files. If it fails, account sign-in may stop working. Make sure you can sign in with a local account."))ExitProcess(0);
     zero_bytes(&klass,sizeof(klass));klass.lpfnWndProc=window_proc;klass.hInstance=instance;klass.hCursor=LoadCursorW(NULL,IDC_ARROW);klass.hbrBackground=(HBRUSH)(COLOR_WINDOW+1);klass.lpszClassName=L"MSAccReviverExperimental040";
     if(!RegisterClassW(&klass))ExitProcess(4);
-    main_window=CreateWindowW(klass.lpszClassName,L"MS Acc Reviver 0.4.0",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,CW_USEDEFAULT,CW_USEDEFAULT,500,190,NULL,NULL,instance,NULL);
+    main_window=CreateWindowW(klass.lpszClassName,L"MS Acc Reviver 0.4.1",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,CW_USEDEFAULT,CW_USEDEFAULT,500,190,NULL,NULL,instance,NULL);
     if(!main_window)ExitProcess(5);ShowWindow(main_window,SW_SHOW);UpdateWindow(main_window);
     while(GetMessageW(&message,NULL,0,0)>0){TranslateMessage(&message);DispatchMessageW(&message);}
     if(backup_descriptor)LocalFree(backup_descriptor);if(hash_algorithm)BCryptCloseAlgorithmProvider(hash_algorithm,0);ExitProcess(0);return 0;

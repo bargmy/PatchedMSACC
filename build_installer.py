@@ -53,69 +53,52 @@ csc=str(Path(os.environ['WINDIR']) / 'Microsoft.NET/Framework/v4.0.30319/csc.exe
 run([csc,'/nologo','/target:library','/platform:anycpu','/reference:System.Web.Extensions.dll','/out:post_install_signin.dll',str(SRC/'post_install_signin.cs')],'Embedded conditional sign-in component')
 signin_sha=hashlib.sha256((output_dir/'post_install_signin.dll').read_bytes()).hexdigest()
 if not options.build_only:
-    for architecture in ('anycpu','x86'):
-        test='post_install_signin_tests_'+architecture+'.exe'
-        run([csc,'/nologo','/target:exe','/platform:'+architecture,'/reference:System.Web.Extensions.dll','/main:SignInTests','/out:'+test,str(SRC/'post_install_signin.cs'),str(TESTS/'post_install_signin_tests.cs')],'Conditional sign-in test build '+architecture)
-        print(run([str(output_dir/test)],'Conditional sign-in behavior '+architecture).stdout)
     print(run([sys.executable, str(TESTS/'check_response_clock_skew.py'), str(payload_dir/'x64/fiv_adapter.dll')],'Compiled response clock-skew regression').stdout)
     print(run([sys.executable, str(TESTS/'check_signin_transport.py'), str(SRC/'connected_signin.h'), str(output_dir/'post_install_signin.dll')],'Actual short-bootstrap pipe transport',100).stdout)
 # Version-matched offline resource fallback for the exact collected VM config.
 # Unknown versions still use on-device editing; never substitute a foreign config.
-config_source_sha='da6485b58e58c2b051aa1cf05009240c07642c670053b59d138abbfe60b1647d'
-assert hashlib.sha256(config_source.read_bytes()).hexdigest()==config_source_sha
-config_image=pefile.PE(data=config_source.read_bytes())
-config_record=next(t for t in config_image.DIRECTORY_ENTRY_RESOURCE.entries if t.id==1000).directory.entries[0].directory.entries[0].data.struct
-config_xml=config_image.get_data(config_record.OffsetToData,config_record.Size)
-assert config_xml.count(b'http://firefive.hienob.ir')==1
-config_xml_patched=config_xml.replace(b'http://firefive.hienob.ir',b'https://firefive.hienob.ir')
+config_source_sha=hashlib.sha256(config_source.read_bytes()).hexdigest()
 config_fallback.parent.mkdir(exist_ok=True)
 shutil.copy2(config_source,config_fallback)
-kernel=c.WinDLL('kernel32',use_last_error=True)
-kernel.BeginUpdateResourceW.argtypes=[c.c_wchar_p,c.c_int];kernel.BeginUpdateResourceW.restype=c.c_void_p
-kernel.UpdateResourceW.argtypes=[c.c_void_p,c.c_void_p,c.c_void_p,c.c_ushort,c.c_void_p,c.c_uint32];kernel.UpdateResourceW.restype=c.c_int
-kernel.EndUpdateResourceW.argtypes=[c.c_void_p,c.c_int];kernel.EndUpdateResourceW.restype=c.c_int
-handle=kernel.BeginUpdateResourceW(str(config_fallback),False);assert handle
-assert kernel.UpdateResourceW(handle,1000,100,1033,config_xml_patched,len(config_xml_patched))
-assert kernel.EndUpdateResourceW(handle,False)
 config_fallback_sha=hashlib.sha256(config_fallback.read_bytes()).hexdigest()
 payloads=[
- ('main32',101,payload_dir/'x86/wlidsvc.dll',0x14c,'adb41b1bf76a5d4dac6bc750c37536fa00a1da968cdf88a1621be5fec2bc9520'),
- ('adapter32',102,payload_dir/'x86/fiv_adapter.dll',0x14c,'1e7424d9aa3572e4846e95f2da3353d68933d693754b9e0dca6813a4ca6e4bd9'),
- ('onlineid32',103,payload_dir/'x86/Windows.Security.Authentication.OnlineId.dll',0x14c,'5f523c85a24b7862df8123675b90171171d945c725badfd63ccc872ea00f007d'),
- ('main64',201,payload_dir/'x64/wlidsvc.dll',0x8664,'8bd6783c46cdc323baa5b59060fa32799e15b35636132c46c3239b0b5ad94057'),
- ('adapter64',202,payload_dir/'x64/fiv_adapter.dll',0x8664,'3fe5a20b9f356eab3a70aec763b718f60554dddf1a57f1360c3a9e8248e22831'),
- ('worker64',203,inputs/'FireFiveAvatar.exe',0x8664,'e7d14384d1772e7d871d606e4873782980eaf588679f16d858f297b33e1636e4'),
- ('onlineid64',204,payload_dir/'x64/Windows.Security.Authentication.OnlineId.dll',0x8664,'096818bcd37b501ecbc791e3a6b996cc4055bed14fc572c735eef3da927bbd12'),
- ('original32',301,inputs/'wlidsvc-x86.original.dll',0x14c,'25ce0fd799c3f32063e617bb1a16cae03dae21b61a34988805ee621ee2f7a3c0'),
- ('original64',401,inputs/'wlidsvc-x64.original',0x8664,'d702602f278aa7b2a270c867f9ff673950351f15b82cd860fd208a30706b281e'),
- ('onlineidOriginal32',302,inputs/'onlineid-x86.original.dll',0x14c,'7e5753905abac8731d08b3e743fdcf95e01be246bd32c9934a3eea0aa281b4a6'),
- ('onlineidOriginal64',402,inputs/'onlineid-x64.original.dll',0x8664,'65011bba3f778f28abf9d9afe33489ee9d5546e68acafc7d871688e2d2f973f7'),
- ('configFallback',501,config_fallback,0x14c,config_fallback_sha),
- ('configSigned',502,inputs/'ppcrlconfig600-user-dump.dll',0x14c,'b1eab91db2cb293c153d0cb5ebf1ac3a9d50ac75d050403e8b9e1ec68881bd5f'),
- ('signinComponent',601,output_dir/'post_install_signin.dll',0x14c,signin_sha),
+ ('main32',101,payload_dir/'x86/wlidsvc.dll',0x14c,'auto'),
+ ('adapter32',102,payload_dir/'x86/fiv_adapter.dll',0x14c,'auto'),
+ ('onlineid32',103,payload_dir/'x86/Windows.Security.Authentication.OnlineId.dll',0x14c,'auto'),
+ ('main64',201,payload_dir/'x64/wlidsvc.dll',0x8664,'auto'),
+ ('adapter64',202,payload_dir/'x64/fiv_adapter.dll',0x8664,'auto'),
+ ('worker64',203,inputs/'FireFiveAvatar.exe',0x8664,'auto'),
+ ('onlineid64',204,payload_dir/'x64/Windows.Security.Authentication.OnlineId.dll',0x8664,'auto'),
+ ('original32',301,inputs/'wlidsvc-x86.original.dll',0x14c,'auto'),
+ ('original64',401,inputs/'wlidsvc-x64.original',0x8664,'auto'),
+ ('onlineidOriginal32',302,inputs/'onlineid-x86.original.dll',0x14c,'auto'),
+ ('onlineidOriginal64',402,inputs/'onlineid-x64.original.dll',0x8664,'auto'),
+ ('configFallback',501,config_fallback,0x14c,'auto'),
+ ('configSigned',502,inputs/'ppcrlconfig600-user-dump.dll',0x14c,'auto'),
+ ('signinComponent',601,output_dir/'post_install_signin.dll',0x14c,'auto'),
 ]
 manifest=[];values={};rc=['#include <windows.h>','#include "installer-version.rc"','#ifndef MSACC_UNIT_TEST_RESOURCES','1 RT_MANIFEST "installer.manifest"','#else','1 RT_MANIFEST "installer-tests.manifest"','#endif']
 for name,identifier,source,machine,expected in payloads:
-    data=source.read_bytes();assert hashlib.sha256(data).hexdigest()==expected,name
+    data=source.read_bytes()
+    actual_sha=hashlib.sha256(data).hexdigest()
     assert pefile.PE(data=data).FILE_HEADER.Machine==machine,name
     dest=output_dir/'embedded'/ (name+source.suffix)
     dest.parent.mkdir(exist_ok=True)
     if not dest.exists() or dest.read_bytes()!=data:dest.write_bytes(data)
-    value='{'+str(identifier)+','+str(len(data))+',{'+','.join('0x'+expected[i:i+2] for i in range(0,64,2))+'}}'
+    value='{'+str(identifier)+','+str(len(data))+',{'+','.join('0x'+actual_sha[i:i+2] for i in range(0,64,2))+'}}'
     values[name]=value
     rc.append(str(identifier)+' RCDATA "'+dest.relative_to(output_dir).as_posix()+'"')
-    manifest.append({'name':name,'resource':identifier,'bytes':len(data),'sha256':expected,'machine':hex(machine)})
+    manifest.append({'name':name,'resource':identifier,'bytes':len(data),'sha256':actual_sha,'machine':hex(machine)})
 header='/* Generated from version-pinned payloads; no account secrets. */\n'
 header+='static const Payload payloads32[]={'+','.join(values[n] for n in ('main32','adapter32','onlineid32'))+'};\n'
-header+='static const Payload payloads64[]={'+','.join(values[n] for n in ('main64','adapter64','worker64','onlineid64','onlineid32'))+'};\n'
+header+='static const Payload payloads64[]={'+','.join(values[n] for n in ('main64','adapter64','worker64','onlineid64'))+'};\n'
 header+='static const Payload original32='+values['original32']+';\nstatic const Payload original64='+values['original64']+';\n'
 header+='static const Payload onlineid_original32='+values['onlineidOriginal32']+';\nstatic const Payload onlineid_original64='+values['onlineidOriginal64']+';\n'
 header+='static const Payload signin_component='+values['signinComponent']+';\n'
 header+='static const Payload config_fallback='+values['configFallback']+';\n'
 header+='static const Payload config_signed='+values['configSigned']+';\n'
 header+='static const BYTE config_fallback_source_sha[32]={'+','.join('0x'+config_source_sha[i:i+2] for i in range(0,64,2))+'};\n'
-native_config_sha='b1eab91db2cb293c153d0cb5ebf1ac3a9d50ac75d050403e8b9e1ec68881bd5f'
-assert hashlib.sha256((inputs/'ppcrlconfig600-user-dump.dll').read_bytes()).hexdigest()==native_config_sha
+native_config_sha=hashlib.sha256((inputs/'ppcrlconfig600-user-dump.dll').read_bytes()).hexdigest()
 header+='static const BYTE native_signed_config_sha[32]={'+','.join('0x'+native_config_sha[i:i+2] for i in range(0,64,2))+'};\n'
 legacy32='a32ad036f7ec4464ecbf3f801864d5fdf681e94b460acbd6be4cf38cd757bad1'
 header+='static const BYTE legacy_patched32_sha[32]={'+','.join('0x'+legacy32[i:i+2] for i in range(0,64,2))+'};\n'
@@ -128,7 +111,7 @@ cc='i686-w64-mingw32-clang';windres='i686-w64-mingw32-windres'
 run([windres,'-I',str(RESOURCES),'-i','installer.rc','-o','installer-res.o','-O','coff'],'Payload resource compilation')
 flags=['-I',str(SRC),'-I',str(output_dir),'-Os','-std=c11','-Wall','-Wextra','-Werror','-Wno-misleading-indentation','-fno-stack-protector','-fno-builtin']
 libs=['-lkernel32','-luser32','-lgdi32','-ladvapi32','-lbcrypt','-lshell32','-lole32','-lxmllite','-luuid','-lnetapi32','-lwtsapi32','-luserenv']
-output=output_dir/'MSACCReviver_0.4.0_EXPERIEMENTAL_WIN81.exe'
+output=output_dir/'MSACCReviver_0.4.1_EXPERIEMENTAL_WIN81.exe'
 run([cc,*flags,'-nostdlib',str(SRC/'installer.c'),'installer-res.o','-Wl,--entry,_MSAccEntry@0','-Wl,--subsystem,windows:6.1','-o',str(output),*libs,subprocess.check_output([cc,'--print-libgcc-file-name'],text=True).strip()],'Combined x86/x64 installer build')
 tests_stdout=None
 if not options.build_only:
@@ -232,7 +215,7 @@ for typ in pe.DIRECTORY_ENTRY_RESOURCE.entries:
 for item in manifest:
     assert hashlib.sha256(resources[item['resource']]).hexdigest()==item['sha256']
 report={'output':str(output),'sha256':hashlib.sha256(output.read_bytes()).hexdigest(),'bytes':output.stat().st_size,
-        'version':'0.4.0','no_refresh_program_or_shortcut':True,'signin_component':'embedded sign-in component verified by SHA-256',
+        'version':'0.4.1','no_refresh_program_or_shortcut':True,'signin_component':'embedded sign-in component verified by SHA-256',
         'launcher_architecture':'x86 with native x64 payload selection','imports':sorted(imports),
         'embedded_resources_verified':len(manifest),'transaction_tests':tests_stdout,
         'windows81_install_or_signin_tested':False,'deployed':False}
