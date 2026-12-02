@@ -16,6 +16,7 @@ static BOOL setup_case(DWORD number,BOOL x64){
     for(DWORD i=0;i<file_count;i++)if(is_onlineid(i)){if(!target_path(i,path)||!resource_bytes(stock_onlineid(i),&bytes,&size)||!write_bytes(path,bytes,size,TRUE,FALSE))return FALSE;}
     zero_bytes(&backup_attributes,sizeof(backup_attributes));backup_attributes.nLength=sizeof(backup_attributes);
     test_service_running=TRUE;test_fail_start=FALSE;test_refresh_config_on_start=FALSE;test_stop_calls=0;test_writes=0;test_fail_after_write=0;
+    test_service_start_type=SERVICE_DEMAND_START;zero_bytes(&test_endpoint,sizeof(test_endpoint));
     if(!target_path(0,path)||!resource_bytes(original_payload,&bytes,&size)||!write_bytes(path,bytes,size,TRUE,FALSE))return FALSE;
     BYTE config_sha[32];
     if(!join_path(config_target,directory,L"ppcrlconfig600.dll")||!hash_file(fixture_config,config_sha)||!copy_file_verified(fixture_config,config_target,FALSE,TRUE,config_sha))return FALSE;
@@ -37,6 +38,12 @@ int wmain(int argc,WCHAR **argv){
     lstrcpyW(test_base,argv[1]);instance=GetModuleHandleW(NULL);if(!init_crypto())return 3;
     for(DWORD architecture=0;architecture<2;architecture++){
         if(!setup_case(architecture+1,architecture!=0))return 4;
+        WCHAR api_path[MAX_PATH];
+        expect(file_count==(architecture?5u:3u)&&payloads[file_count-1].id==103&&
+            stock_onlineid(file_count-1)==&onlineid_original32&&target_path(file_count-1,path)&&
+            join_path(api_path,architecture?wow_system_directory:system_directory,L"Windows.Security.Authentication.OnlineId.dll")&&
+            !lstrcmpW(path,api_path)&&(!architecture||(payloads[3].id==204&&stock_onlineid(3)==&onlineid_original64)),
+            "payload selection includes native OnlineId and maps x86 OnlineId to SysWOW64 on x64");
         expect(install_patch(),architecture?"x64 install transaction":"x86 install transaction");
         expect(desired_present()&&test_service_running,"all selected payload hashes and running service verified");
         expect(read_active(id,&state)==1&&state.phase==PH_ACTIVE,"subsequent run exposes valid revert state");
@@ -117,8 +124,11 @@ int wmain(int argc,WCHAR **argv){
         BYTE *different=HeapAlloc(GetProcessHeap(),0,size);if(!different)return 29;
         copy_bytes(different,bytes,size);
         for(DWORD i=0;i+sizeof(VS_FIXEDFILEINFO)<=size;i++){
-            if(*(DWORD *)(different+i)==VS_FFI_SIGNATURE&&*(DWORD *)(different+i+4)==0x10000){
-                ((VS_FIXEDFILEINFO *)(different+i))->dwFileVersionLS^=1;changed=TRUE;break;
+            DWORD signature,version;
+            copy_bytes(&signature,different+i,sizeof(signature));
+            copy_bytes(&version,different+i+sizeof(signature),sizeof(version));
+            if(signature==VS_FFI_SIGNATURE&&version==0x10000){
+                different[i+offsetof(VS_FIXEDFILEINFO,dwFileVersionLS)]^=1;changed=TRUE;break;
             }
         }
         if(!changed||!write_bytes(path,different,size,FALSE,FALSE)||!hash_file(path,digest))return 30;
@@ -154,6 +164,50 @@ int wmain(int argc,WCHAR **argv){
         if(!write_legacy(id,&state)||!write_active(id))return 40;
         expect(install_patch()&&desired_present()&&revert_patch()&&original_restored(),"real v1 journal upgrades and reverts every selected architecture target");
     }
+    if(!setup_case(27,TRUE))return 41;
+    test_service_running=FALSE;
+    expect(install_patch()&&test_service_running&&test_service_start_type==SERVICE_DEMAND_START&&endpoint_is_current()==1,
+        "demand-start service actually runs and installs the endpoint");
+    test_service_running=FALSE;test_fail_start=TRUE;
+    expect(!install_patch()&&!test_service_running&&desired_present()&&read_active(id,&state)==1&&state.phase==PH_ACTIVE,
+        "failed restart during reinstall restores the stopped service and active journal");
+    expect(install_patch()&&test_service_running,"reinstall starts an already-patched stopped service");
+    test_service_start_type=SERVICE_AUTO_START;
+    expect(revert_patch()&&!test_service_running&&test_service_start_type==SERVICE_DEMAND_START&&endpoint_is_current()==0,
+        "revert restores the original startup type, stopped state and missing endpoint");
+    if(!setup_case(28,FALSE))return 42;
+    const WCHAR previous_url[]=L"https://login.live.com";
+    test_endpoint.exists=TRUE;test_endpoint.type=REG_SZ;test_endpoint.bytes=sizeof(previous_url);
+    copy_bytes(test_endpoint.value,previous_url,sizeof(previous_url));
+    test_fail_start=TRUE;
+    expect(!install_patch()&&test_endpoint.exists&&test_endpoint.type==REG_SZ&&test_endpoint.bytes==sizeof(previous_url)&&
+        equal_bytes(test_endpoint.value,previous_url,sizeof(previous_url))&&original_restored(),
+        "failed start rolls back the exact prior registry value");
+    if(!setup_case(29,FALSE)||!target_path(0,path))return 43;
+    {
+        const BYTE *stock;DWORD size;IMAGE_DOS_HEADER dos;IMAGE_FILE_HEADER header;IMAGE_SECTION_HEADER section;
+        if(!resource_bytes(original_payload,&stock,&size))return 44;
+        copy_bytes(&dos,stock,sizeof(dos));
+        copy_bytes(&header,stock+dos.e_lfanew+sizeof(DWORD),sizeof(header));
+        copy_bytes(&section,stock+dos.e_lfanew+sizeof(DWORD)+sizeof(header)+header.SizeOfOptionalHeader,sizeof(section));
+        if(!section.SizeOfRawData||section.PointerToRawData>=size)return 45;
+        BYTE *modified=HeapAlloc(GetProcessHeap(),0,size);if(!modified)return 46;
+        copy_bytes(modified,stock,size);modified[section.PointerToRawData]^=1;
+        BOOL saved=write_bytes(path,modified,size,FALSE,FALSE);
+        HeapFree(GetProcessHeap(),0,modified);
+        if(!saved)return 47;
+        expect(!install_patch()&&failure_code==ERROR_REVISION_MISMATCH&&test_stop_calls==0&&read_active(id,&state)==0,
+            "same-architecture service with incompatible mapped bytes is rejected before mutation");
+    }
+    if(!setup_case(30,FALSE)||!install_patch()||read_active(id,&state)!=1||!generation_path(id,directory)||
+       !join_path(path,directory,L"endpoint.bin"))return 48;
+    EndpointBackup endpoint_backup;
+    if(!small_read(path,(BYTE *)&endpoint_backup,sizeof(endpoint_backup)))return 49;
+    endpoint_backup.snapshot.value[0]^=1;
+    if(!write_bytes(path,(const BYTE *)&endpoint_backup,sizeof(endpoint_backup),FALSE,TRUE))return 50;
+    stopped=test_stop_calls;
+    expect(!revert_patch()&&test_stop_calls==stopped&&desired_present()&&endpoint_is_current()==1,
+        "corrupt endpoint backup blocks revert before files, service or registry are changed");
     BCryptCloseAlgorithmProvider(hash_algorithm,0);
     printf("RESULT failures=%d (filesystem is an isolated fixture; service control is mocked)\n",errors);
     return errors?1:0;

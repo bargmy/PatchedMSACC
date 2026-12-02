@@ -128,6 +128,10 @@ static BOOL config_resource(const WCHAR *path,BYTE **xml,DWORD *size){
     *xml=(BYTE *)HeapAlloc(GetProcessHeap(),0,*size);if(!*xml)goto done;copy_bytes(*xml,data,*size);ok=TRUE;
 done:if(file!=INVALID_HANDLE_VALUE)CloseHandle(file);if(module)FreeLibrary(module);if(header)HeapFree(GetProcessHeap(),0,header);return ok;
 }
+static BOOL known_edited_config(const BYTE sha[32]){
+    return equal_bytes(sha,config_fallback_source_sha,32)||equal_bytes(sha,config_fallback.sha,32)||
+           equal_bytes(sha,historical_config_fallback,32);
+}
 static BOOL build_config_candidate(const WCHAR *source,const WCHAR *candidate,BYTE sha[32]){
     BYTE before[32],*xml=NULL,*patched=NULL;DWORD size=0,written=0,changes=0;BOOL ok=FALSE;HANDLE update=NULL;
     if(!hash_file(source,before)){fail(L"PPCRL input hash/read",GetLastError());goto done;}
@@ -141,13 +145,10 @@ static BOOL build_config_candidate(const WCHAR *source,const WCHAR *candidate,BY
     }
     /* Repair the exact historical resource-edited configs with their genuine
      * signed original. Native transport hooks perform endpoint translation. */
-    if(equal_bytes(before,config_fallback_source_sha,32)||equal_bytes(before,config_fallback.sha,32)){
+    if(known_edited_config(before)){
         const BYTE *bytes;DWORD length;
         if(!resource_bytes(&config_signed,&bytes,&length)||!write_bytes(candidate,bytes,length,TRUE,TRUE)||!file_matches(candidate,config_signed.sha)){fail(L"Config fallback",GetLastError());goto done;}
         copy_bytes(sha,config_signed.sha,32);ok=TRUE;goto done;
-    }
-    if(equal_bytes(before,config_fallback.sha,32)){
-        ok=copy_file_verified(source,candidate,TRUE,TRUE,before);if(ok)copy_bytes(sha,before,32);else fail(L"Config copy",GetLastError());goto done;
     }
     if(!config_resource(source,&xml,&size)){fail(L"PPCRL resource-only PE/type1000/name100/lang1033 read",GetLastError());goto done;}
     if(!rewrite_config_xml(xml,size,&patched,&written,&changes))goto done;
@@ -161,7 +162,7 @@ static BOOL build_config_candidate(const WCHAR *source,const WCHAR *candidate,BY
         if(verify)HeapFree(GetProcessHeap(),0,verify);if(!same){fail(L"PPCRL candidate resource verification",ERROR_INVALID_DATA);goto done;}
     }
     ok=hash_file(candidate,sha);if(!ok)fail(L"PPCRL candidate hash",GetLastError());
-    if(ok&&equal_bytes(sha,config_fallback.sha,32)){
+    if(ok&&known_edited_config(sha)){
         const BYTE *bytes;DWORD length;
         ok=resource_bytes(&config_signed,&bytes,&length)&&write_bytes(candidate,bytes,length,FALSE,TRUE)&&file_matches(candidate,config_signed.sha);
         if(ok)copy_bytes(sha,config_signed.sha,32);else fail(L"Restore signed config candidate",GetLastError());
