@@ -200,34 +200,31 @@ FIV_EXPORT FIV_CODE void FivPicFormatRecord(const FivGetterRecord *r, WCHAR out[
 }
 static FIV_CODE HRESULT snapshotV(const WCHAR *src, WCHAR *dst, DWORD cap, DWORD *outLen){
     DWORD i; if(!src||!dst||cap==0) return E_INVALIDARG;
-    __try { for(i=0;i<cap;i++){ WCHAR c=src[i]; dst[i]=c; if(c==0){ if(outLen)*outLen=i; return S_OK; } } return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER); }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return HRESULT_FROM_WIN32(ERROR_INVALID_DATA); }
+    for(i=0;i<cap;i++){ WCHAR c=src[i]; dst[i]=c; if(c==0){ if(outLen)*outLen=i; return S_OK; } }
+    return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
 }
 static FIV_CODE HRESULT fetchV(FivCallbackTable *tbl, void *identity, const WCHAR *name, WCHAR *dst, DWORD cap, BOOL *present, DWORD *outLen){
-    NativeCStringW cstr; HRESULT hr, result; BOOL constructed=FALSE;
+    NativeCStringW cstr; HRESULT hr;
     memset(&cstr,0,sizeof(cstr)); dst[0]=0; *present=FALSE; if(outLen)*outLen=0;
-    __try { tbl->ctor(&cstr); constructed=TRUE; } __except (EXCEPTION_EXECUTE_HANDLER) { return E_FAIL; }
-    if(!constructed) return E_FAIL;
-    if(!cstr.str || (DWORD64)cstr.str <= 0x18) return E_FAIL;
-    __try {
-        hr = tbl->get(identity, name, &cstr);
-        if(hr==S_FALSE){
-            BOOL empty=FALSE;
-            __try { empty = (!cstr.str || cstr.str[0]==0); } __except (EXCEPTION_EXECUTE_HANDLER) { empty=FALSE; }
-            if(!empty){ result=HRESULT_FROM_WIN32(ERROR_INVALID_DATA); goto done; }
-            dst[0]=0; *present=FALSE; result=S_FALSE; goto done;
-        }
-        if(FAILED(hr)){ result=hr; goto done; }
-        if(hr!=S_OK){ result=HRESULT_FROM_WIN32(ERROR_INVALID_DATA); goto done; }
-        {
-            HRESULT shr=snapshotV(cstr.str,dst,cap,outLen);
-            if(FAILED(shr)){ result=shr; goto done; }
-            if(dst[0]==0){ result=HRESULT_FROM_WIN32(ERROR_INVALID_DATA); goto done; }
-            *present=TRUE; result=S_OK; goto done;
-        }
-    done: ;
-    } __finally { tbl->dtor(&cstr); }
-    return result;
+    if(!tbl || !tbl->ctor || !tbl->dtor || !tbl->get) return E_FAIL;
+    tbl->ctor(&cstr);
+    if(!cstr.str || (DWORD64)cstr.str <= 0x18){ tbl->dtor(&cstr); return E_FAIL; }
+    hr = tbl->get(identity, name, &cstr);
+    if(hr==S_FALSE){
+        BOOL empty = (!cstr.str || cstr.str[0]==0);
+        tbl->dtor(&cstr);
+        if(!empty) return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        dst[0]=0; *present=FALSE; return S_FALSE;
+    }
+    if(FAILED(hr)){ tbl->dtor(&cstr); return hr; }
+    if(hr!=S_OK){ tbl->dtor(&cstr); return HRESULT_FROM_WIN32(ERROR_INVALID_DATA); }
+    {
+        HRESULT shr=snapshotV(cstr.str,dst,cap,outLen);
+        tbl->dtor(&cstr);
+        if(FAILED(shr)) return shr;
+        if(dst[0]==0) return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        *present=TRUE; return S_OK;
+    }
 }
 static FIV_CODE BOOL isLowerHex(WCHAR c){return (c>=L'0'&&c<=L'9')||(c>=L'a'&&c<=L'f');}
 static FIV_CODE BOOL isB32(WCHAR c){return (c>=L'a'&&c<=L'z')||(c>=L'2'&&c<=L'7');}
@@ -429,61 +426,58 @@ static FIV_CODE __attribute__((unused)) HRESULT realSetter(const BYTE *bytes, DW
     if(applyOut) *applyOut=E_PENDING;
     if(streamHrOut) *streamHrOut=E_PENDING;
     if(!bytes||len==0)return E_INVALIDARG;
-    /* __try/__finally releases master/image/broker on every path incl exception. */
-    __try {
-        h1=GlobalAlloc(GMEM_MOVEABLE,(SIZE_T)len);
-        if(!h1){ hr=E_OUTOFMEMORY; if(streamHrOut) *streamHrOut=hr; __leave; }
-        { BYTE *p=(BYTE*)GlobalLock(h1); if(!p){ GlobalFree(h1); h1=NULL; hr=E_FAIL; if(streamHrOut) *streamHrOut=hr; __leave; } memcpylocal(p,bytes,len); GlobalUnlock(h1); }
-        /* CreateStreamOnHGlobal with fDeleteOnRelease=TRUE transfers HGLOBAL
-         * ownership ONLY on success. On failure the caller still owns the
-         * handle and must free it (v2 nulled it unconditionally => leak).
-         * S_OK with NULL *out is also possible; treat as E_FAIL (never S_OK). */
-        hr=CreateStreamOnHGlobal(h1,TRUE,&master);
-        if(FAILED(hr)){ if(streamHrOut) *streamHrOut=hr; GlobalFree(h1); h1=NULL; if(master){ master->lpVtbl->Release(master); master=NULL; } __leave; }
-        if(!master){ hr=E_FAIL; if(streamHrOut) *streamHrOut=hr; GlobalFree(h1); h1=NULL; __leave; }
-        h1=NULL; /* ownership now with master stream */
-        h2=GlobalAlloc(GMEM_MOVEABLE,(SIZE_T)len);
-        if(!h2){ hr=E_OUTOFMEMORY; if(streamHrOut) *streamHrOut=hr; __leave; }
-        { BYTE *p=(BYTE*)GlobalLock(h2); if(!p){ GlobalFree(h2); h2=NULL; hr=E_FAIL; if(streamHrOut) *streamHrOut=hr; __leave; } memcpylocal(p,bytes,len); GlobalUnlock(h2); }
-        hr=CreateStreamOnHGlobal(h2,TRUE,&image);
-        if(FAILED(hr)){ if(streamHrOut) *streamHrOut=hr; GlobalFree(h2); h2=NULL; if(image){ image->lpVtbl->Release(image); image=NULL; } __leave; }
-        if(!image){ hr=E_FAIL; if(streamHrOut) *streamHrOut=hr; GlobalFree(h2); h2=NULL; __leave; }
-        h2=NULL; /* ownership now with image stream */
-        /* Both IStreams are made: stream stage succeeded (before activation). */
-        if(streamHrOut) *streamHrOut=S_OK;
-        /* Broker activation (CLSCTX_INPROC_SERVER). Written to *activationOut
-         * IMMEDIATELY after the call (including E_ACCESSDENIED) so activation
-         * failure is distinguishable from SetUserTile failure. No fallback
-         * activation (no LOCAL_SERVER/CreateObjectAsSystem switch, no
-         * CoInitializeSecurity, no registry) is attempted -- split only. */
+    h1=GlobalAlloc(GMEM_MOVEABLE,(SIZE_T)len);
+    if(!h1){ hr=E_OUTOFMEMORY; if(streamHrOut) *streamHrOut=hr; goto done; }
+    { BYTE *p=(BYTE*)GlobalLock(h1); if(!p){ GlobalFree(h1); h1=NULL; hr=E_FAIL; if(streamHrOut) *streamHrOut=hr; goto done; } memcpylocal(p,bytes,len); GlobalUnlock(h1); }
+    /* CreateStreamOnHGlobal with fDeleteOnRelease=TRUE transfers HGLOBAL
+     * ownership ONLY on success. On failure the caller still owns the
+     * handle and must free it (v2 nulled it unconditionally => leak).
+     * S_OK with NULL *out is also possible; treat as E_FAIL (never S_OK). */
+    hr=CreateStreamOnHGlobal(h1,TRUE,&master);
+    if(FAILED(hr)){ if(streamHrOut) *streamHrOut=hr; GlobalFree(h1); h1=NULL; if(master){ master->lpVtbl->Release(master); master=NULL; } goto done; }
+    if(!master){ hr=E_FAIL; if(streamHrOut) *streamHrOut=hr; GlobalFree(h1); h1=NULL; goto done; }
+    h1=NULL; /* ownership now with master stream */
+    h2=GlobalAlloc(GMEM_MOVEABLE,(SIZE_T)len);
+    if(!h2){ hr=E_OUTOFMEMORY; if(streamHrOut) *streamHrOut=hr; goto done; }
+    { BYTE *p=(BYTE*)GlobalLock(h2); if(!p){ GlobalFree(h2); h2=NULL; hr=E_FAIL; if(streamHrOut) *streamHrOut=hr; goto done; } memcpylocal(p,bytes,len); GlobalUnlock(h2); }
+    hr=CreateStreamOnHGlobal(h2,TRUE,&image);
+    if(FAILED(hr)){ if(streamHrOut) *streamHrOut=hr; GlobalFree(h2); h2=NULL; if(image){ image->lpVtbl->Release(image); image=NULL; } goto done; }
+    if(!image){ hr=E_FAIL; if(streamHrOut) *streamHrOut=hr; GlobalFree(h2); h2=NULL; goto done; }
+    h2=NULL; /* ownership now with image stream */
+    /* Both IStreams are made: stream stage succeeded (before activation). */
+    if(streamHrOut) *streamHrOut=S_OK;
+    /* Broker activation (CLSCTX_INPROC_SERVER). Written to *activationOut
+     * IMMEDIATELY after the call (including E_ACCESSDENIED) so activation
+     * failure is distinguishable from SetUserTile failure. No fallback
+     * activation (no LOCAL_SERVER/CreateObjectAsSystem switch, no
+     * CoInitializeSecurity, no registry) is attempted -- split only. */
 #ifdef FIV_TEST_HOOKS
-        if(g_coCreateBrokerHook){
-            hr=g_coCreateBrokerHook(&broker);
-            if(activationOut) *activationOut=hr;
-            if(FAILED(hr)){ if(broker){ broker->lpVtbl->Release(broker); broker=NULL; } __leave; }
-            if(!broker){ if(activationOut) *activationOut=E_FAIL; hr=E_FAIL; __leave; }
-            hr=broker->lpVtbl->SetUserTile(broker,master,image,NULL,scale);
-            if(applyOut) *applyOut=hr;
-            __leave;
-        }
-#endif
-        hr=CoCreateInstance(&CLSID_CUserTileBroker,NULL,CLSCTX_INPROC_SERVER,&IID_IUserTileBroker,(LPVOID*)&broker);
+    if(g_coCreateBrokerHook){
+        hr=g_coCreateBrokerHook(&broker);
         if(activationOut) *activationOut=hr;
-        if(FAILED(hr)){ if(broker){ broker->lpVtbl->Release(broker); broker=NULL; } __leave; }
-        if(!broker){ if(activationOut) *activationOut=E_FAIL; hr=E_FAIL; __leave; }
-        /* SetUserTile is called ONLY IF all gates above passed (caller guarantees validated+token context).
-         * vtable slot 3, RCX=this RDX=master R8=image R9=NULL first stack arg=scale. */
+        if(FAILED(hr)){ if(broker){ broker->lpVtbl->Release(broker); broker=NULL; } goto done; }
+        if(!broker){ if(activationOut) *activationOut=E_FAIL; hr=E_FAIL; goto done; }
         hr=broker->lpVtbl->SetUserTile(broker,master,image,NULL,scale);
         if(applyOut) *applyOut=hr;
-    } __finally {
-        if(broker){ broker->lpVtbl->Release(broker); broker=NULL; }
-        if(image){ image->lpVtbl->Release(image); image=NULL; }
-        if(master){ master->lpVtbl->Release(master); master=NULL; }
-        /* Leftover handles occur only if an exception struck before ownership
-         * transfer; freeing here on null-check is safe (transferred = NULL). */
-        if(h1){ GlobalFree(h1); h1=NULL; }
-        if(h2){ GlobalFree(h2); h2=NULL; }
+        goto done;
     }
+#endif
+    hr=CoCreateInstance(&CLSID_CUserTileBroker,NULL,CLSCTX_INPROC_SERVER,&IID_IUserTileBroker,(LPVOID*)&broker);
+    if(activationOut) *activationOut=hr;
+    if(FAILED(hr)){ if(broker){ broker->lpVtbl->Release(broker); broker=NULL; } goto done; }
+    if(!broker){ if(activationOut) *activationOut=E_FAIL; hr=E_FAIL; goto done; }
+    /* SetUserTile is called ONLY IF all gates above passed (caller guarantees validated+token context).
+     * vtable slot 3, RCX=this RDX=master R8=image R9=NULL first stack arg=scale. */
+    hr=broker->lpVtbl->SetUserTile(broker,master,image,NULL,scale);
+    if(applyOut) *applyOut=hr;
+done:
+    if(broker){ broker->lpVtbl->Release(broker); broker=NULL; }
+    if(image){ image->lpVtbl->Release(image); image=NULL; }
+    if(master){ master->lpVtbl->Release(master); master=NULL; }
+    /* Leftover handles occur only if an error struck before ownership
+     * transfer; freeing here on null-check is safe (transferred = NULL). */
+    if(h1){ GlobalFree(h1); h1=NULL; }
+    if(h2){ GlobalFree(h2); h2=NULL; }
     return hr;
 }
 #ifdef FIV_TEST_HOOKS
@@ -507,18 +501,15 @@ static FIV_CODE DWORD fivPicBitsSetter(void *origRdi, void *origRbp, void *origR
     memset(ct,0,sizeof(ct));
     if(rec){ memset(rec,0,sizeof(*rec)); rec->h1=E_PENDING; rec->h2=E_PENDING; rec->h3=E_PENDING; rec->setterHr=E_PENDING; rec->fetchHr=E_PENDING; rec->wicHr=E_PENDING; rec->comHr=E_PENDING; rec->activationHr=E_PENDING; rec->setUserTileHr=E_PENDING; rec->streamHr=E_PENDING; rec->stage=0; rec->tli=0xFFFFFFFFu; rec->otf=E_PENDING; rec->pohr=E_PENDING; }
     if(rec)rec->queueHr=E_PENDING;
+    /* No SEH on x86+mingw: wrap body in do/while(0) so break jumps to cleanup.
+     * Cleanup frees imgBuf/threadSid/buf/token and CoUninitialize exactly once,
+     * then returns bits. break is used instead of goto because C forbids jumping
+     * over variable declarations with initializers. */
+    do {
     /* 1) Frame gate FIRST: return numeric bits only if invalid (no resources held yet). */
     BOOL frameOk=(origRdi&&origRbp&&origRsp&&((BYTE*)origRbp-(BYTE*)origRsp)==256);
-    if(!frameOk){ if(rec)rec->bits=bits; return bits; }
-    /* Single __try/__finally: every early `return` inside the body still runs the
-     * __finally cleanup (token/buf/threadSid/imgBuf/CoUninitialize). v2 had early
-     * returns that bypassed the post-__try cleanup entirely, leaking all four.
-     * Nested __try/__except inside converts a fault to bits=1; the outer finally
-     * still runs exactly once. Pointers are freed then nulled inside finally (and
-     * never read after free) so an exception cannot double-free. */
-    __try {
-    __try {
-        frameSid=*(LPWSTR*)((BYTE*)origRsp+0x78);
+    if(!frameOk){ if(rec)rec->bits=bits; break; }
+    frameSid=*(LPWSTR*)((BYTE*)origRsp+0x78);
         if((DWORD64)frameSid<0x10000) frameSid=NULL;
         /* Token gate data (real path). No fallback to process/system token. */
 #ifdef FIV_TEST_HOOKS
@@ -547,7 +538,7 @@ static FIV_CODE DWORD fivPicBitsSetter(void *origRdi, void *origRbp, void *origR
             }
         }
         /* 2) Native getter binding */
-        if(!tbl || !tbl->ctor || !tbl->dtor || !tbl->get){ if(rec)rec->bits=bits; return bits; }
+        if(!tbl || !tbl->ctor || !tbl->dtor || !tbl->get){ if(rec)rec->bits=bits; break; }
         WCHAR puidBuf[78],cidBuf[62],avBuf[129]; BOOL hp=FALSE,hc=FALSE,ha=FALSE; DWORD lp=0,lc=0,la=0;
         HRESULT h1=fetchV(tbl,origRdi,L"PUID",puidBuf,78,&hp,&lp);
         if(h1==S_OK&&hp) bits|=64;
@@ -563,9 +554,9 @@ static FIV_CODE DWORD fivPicBitsSetter(void *origRdi, void *origRbp, void *origR
         WCHAR objPath[48];
         BOOL bound = (h1==S_OK&&hp&&h2==S_OK&&hc&&validateSubject(puidBuf)&&cidMatches(cidBuf,puidBuf)
                       &&(h3==S_OK&&ha&&ha&&avatarStrictParse(avBuf,objPath,48)));
-        if(!bound){ if(rec)rec->bits=bits; return bits; }
+        if(!bound){ if(rec)rec->bits=bits; break; }
         /* 3) Token gate: require all three bits, else no fetch/no setter. No fallback. */
-        if((bits&2)==0||(bits&4)==0||(bits&8)==0){ if(rec)rec->bits=bits; return bits; }
+        if((bits&2)==0||(bits&4)==0||(bits&8)==0){ if(rec)rec->bits=bits; break; }
         /* 4) Fetch the already-validated own canonical URL only. */
         {
             HRESULT fhr;
@@ -576,17 +567,17 @@ static FIV_CODE DWORD fivPicBitsSetter(void *origRdi, void *origRbp, void *origR
             fhr=realFetch(objPath,&imgBuf,&imgLen,&imgStatus,ct,128);
 #endif
             if(rec){ rec->fetchHr=fhr; rec->fetchLen=imgLen; rec->fetchStatus=imgStatus; }
-            if(FAILED(fhr)||!imgBuf||imgLen==0){ if(rec)rec->bits=bits; return bits; }
-            if(imgStatus!=200){ if(rec)rec->bits=bits; return bits; }
-            if(!contentTypeOk(ct)){ if(rec)rec->bits=bits; return bits; }
-            if(imgLen>FIV_MAX_BYTES){ if(rec)rec->bits=bits; return bits; }
+            if(FAILED(fhr)||!imgBuf||imgLen==0){ if(rec)rec->bits=bits; break; }
+            if(imgStatus!=200){ if(rec)rec->bits=bits; break; }
+            if(!contentTypeOk(ct)){ if(rec)rec->bits=bits; break; }
+            if(imgLen>FIV_MAX_BYTES){ if(rec)rec->bits=bits; break; }
             bits|=4096; /* fetch ok */
         }
         /* COM init once for WIC + setter (+ storeQI probe); S_OK/S_FALSE -> CoUninitialize; else skip.
          * comHr=CoInitializeEx only. activationHr (broker CoCreateInstance) and setterHr
          * (SetUserTile apply) stay E_PENDING here; they are filled by realSetter outs. */
         comHr=CoInitializeEx(NULL,COINIT_MULTITHREADED|COINIT_DISABLE_OLE1DDE);
-        if(comHr==S_OK||comHr==S_FALSE){ didCom=TRUE; } else { if(rec){rec->comHr=comHr; rec->bits=bits;} return bits; }
+        if(comHr==S_OK||comHr==S_FALSE){ didCom=TRUE; } else { if(rec){rec->comHr=comHr; rec->bits=bits;} break; }
         if(rec)rec->comHr=comHr;
         /* WIC full decode + limits (real WIC always here; success-path tests supply
          * a genuinely valid small image so WIC passes; broker is never activated in tests). */
@@ -594,7 +585,7 @@ static FIV_CODE DWORD fivPicBitsSetter(void *origRdi, void *origRbp, void *origR
             UINT ww=0,hh=0;
             HRESULT whr=wicValidate(imgBuf,imgLen,&ww,&hh);
             if(rec){ rec->wicHr=whr; rec->wicW=ww; rec->wicH=hh; }
-            if(FAILED(whr)){ if(rec)rec->bits=bits; return bits; }
+            if(FAILED(whr)){ if(rec)rec->bits=bits; break; }
             bits|=8192; /* wic ok */
         }
         /* 4b) Token revalidation at the actual setter boundary (AFTER fetch+WIC).
@@ -665,13 +656,13 @@ static FIV_CODE DWORD fivPicBitsSetter(void *origRdi, void *origRbp, void *origR
                 if(tokTrue){ CloseHandle(tokTrue); tokTrue=NULL; }
             }
             if(rec){ rec->tli=tliVal; rec->otf=otfHr; }
-            if(!reOk){ if(rec)rec->bits=bits; return bits; }
+            if(!reOk){ if(rec)rec->bits=bits; break; }
         }
         /* 5) Setter -- ONLY inside validated+token context. Scale fail-closed if shcore import unavailable. */
         {
             HRESULT shr;
             int scale=0;
-            if(!fivResolveScale(&scale)){ if(rec)rec->setterHr=E_FAIL; if(rec)rec->bits=bits; return bits; }
+            if(!fivResolveScale(&scale)){ if(rec)rec->setterHr=E_FAIL; if(rec)rec->bits=bits; break; }
             /* scale must be [70..500]; resolver already maps invalid->100, fail-closed above. */
             bits|=1024; /* setter attempt */
             /* READ-ONLY process-token probe immediately before SetUserTile.
@@ -705,24 +696,20 @@ static FIV_CODE DWORD fivPicBitsSetter(void *origRdi, void *origRbp, void *origR
         /* storeQI probe (bit 32) inside same COM context, as in getter baseline. */
         { IUnknown*o=NULL; HRESULT hq=CoCreateInstance(&CLSID_FivUserTileStore,NULL,CLSCTX_INPROC_SERVER,&IID_FivUserTileStore,(LPVOID*)&o); if(hq==S_OK&&o){o->lpVtbl->Release(o); bits|=32;} }
         if(rec)rec->bits=bits;
-        return bits;
-    } __except (EXCEPTION_EXECUTE_HANDLER) { bits=1; if(rec)rec->bits=bits; return bits; }
-    } __finally {
-        if(imgBuf){ HeapFree(GetProcessHeap(),0,imgBuf); imgBuf=NULL; }
-        if(threadSid){ LocalFree(threadSid); threadSid=NULL; }
-        if(buf){ HeapFree(GetProcessHeap(),0,buf); buf=NULL; }
-        if(token){ CloseHandle(token); token=NULL; }
-        if(didCom){ CoUninitialize(); didCom=FALSE; }
-        if(rec)rec->bits=bits;
-    }
+        break;
+    } while(0);
+    if(imgBuf){ HeapFree(GetProcessHeap(),0,imgBuf); imgBuf=NULL; }
+    if(threadSid){ LocalFree(threadSid); threadSid=NULL; }
+    if(buf){ HeapFree(GetProcessHeap(),0,buf); buf=NULL; }
+    if(token){ CloseHandle(token); token=NULL; }
+    if(didCom){ CoUninitialize(); didCom=FALSE; }
     return bits;
 }
 
 FIV_EXPORT FIV_CODE void WINAPI FivPicDiagC(void *origRdi, void *origRbp, void *origRsp, FivCallbackTable *tbl){
     DWORD savedErr=GetLastError(); DWORD bits=1; FivGetterRecord rec; memset(&rec,0,sizeof(rec)); rec.h1=E_PENDING; rec.h2=E_PENDING; rec.h3=E_PENDING; rec.setterHr=E_PENDING; rec.fetchHr=E_PENDING; rec.wicHr=E_PENDING; rec.comHr=E_PENDING; rec.activationHr=E_PENDING; rec.setUserTileHr=E_PENDING; rec.streamHr=E_PENDING; rec.tli=0xFFFFFFFFu; rec.otf=E_PENDING; rec.pohr=E_PENDING;
     rec.queueHr=E_PENDING;
-    __try { bits=fivPicBitsSetter(origRdi,origRbp,origRsp,tbl,&rec); rec.bits=bits; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { bits=1; rec.bits=1; }
+    bits=fivPicBitsSetter(origRdi,origRbp,origRsp,tbl,&rec); rec.bits=bits;
 #ifdef FIV_TEST_HOOKS
     { unsigned long long i; BYTE *dp=(BYTE*)&g_lastRecord; const BYTE *sp=(const BYTE*)&rec; for(i=0;i<sizeof(rec);i++) dp[i]=sp[i]; }
 #endif
