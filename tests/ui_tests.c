@@ -2,6 +2,7 @@
 #define MSACC_UI_TEST
 #define _WIN32_WINNT 0x0603
 #include <stdio.h>
+#include <wchar.h>
 #include "installer.c"
 static int errors;
 static void check(BOOL ok,const char *name){printf("%s %s\n",ok?"PASS":"FAIL",name);if(!ok)errors++;}
@@ -16,6 +17,19 @@ static BOOL CALLBACK count_child(HWND child,LPARAM context){(*(int *)context)++;
 int wmain(int argc,WCHAR **argv){
     if(argc!=2)return 2;instance=GetModuleHandleW(NULL);if(!init_crypto()||!join_path(backup_root,argv[1],L"absent-ui-backup"))return 3;
     native64=FALSE;select_payloads();
+    struct { WCHAR text[256]; DWORD sentinel; } message={{0},0x12345678};
+    SetLastError(ERROR_INVALID_HANDLE);
+    check(signin_error_text(message.text,COUNT_OF(message.text),SIGNIN_VERIFICATION_FAILED,SIGNIN_VERIFY_ERROR)&&
+          wcsstr(message.text,L"0xA004F501")&&message.sentinel==0x12345678,"verification failure formats the worker error within the message buffer");
+    check(signin_error_text(message.text,COUNT_OF(message.text),SIGNIN_FAILED,ERROR_ACCESS_DENIED)&&
+          wcsstr(message.text,L"0x00000005"),"sign-in message uses the provided code independently of UI last error");
+    struct { WCHAR text[4]; WCHAR sentinel; } short_message={{0},L'Z'};
+    check(!signin_error_text(short_message.text,COUNT_OF(short_message.text),SIGNIN_FAILED,ERROR_ACCESS_DENIED)&&
+          short_message.sentinel==L'Z',"a small sign-in error buffer remains bounded");
+    check(signin_result(0)==SIGNIN_UPDATED&&signin_result(1)==SIGNIN_SKIPPED&&signin_result(ERROR_CANCELLED)==SIGNIN_CANCELED&&
+          signin_result((DWORD)HRESULT_FROM_WIN32(ERROR_CANCELLED))==SIGNIN_CANCELED&&
+          signin_result(SIGNIN_VERIFY_ERROR)==SIGNIN_VERIFICATION_FAILED&&signin_result(0x80070005u)==SIGNIN_FAILED,
+          "child exit codes distinguish all sign-in outcomes");
     WNDCLASSW klass;zero_bytes(&klass,sizeof(klass));klass.lpfnWndProc=window_proc;klass.hInstance=instance;klass.lpszClassName=L"MSAccReviverUITest";klass.hbrBackground=(HBRUSH)(COLOR_WINDOW+1);RegisterClassW(&klass);
     main_window=CreateWindowW(klass.lpszClassName,L"MS Acc Reviver",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,0,0,500,190,NULL,NULL,instance,NULL);
     RECT r;GetWindowRect(main_window,&r);check(r.right-r.left==500&&r.bottom-r.top==190,"original 500x190 main window");

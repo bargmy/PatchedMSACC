@@ -54,6 +54,11 @@ typedef struct {
 
 static const WCHAR *const names32[]={L"wlidsvc.dll",L"fiv_adapter.dll",L"Windows.Security.Authentication.OnlineId.dll"};
 static const WCHAR *const names64[]={L"wlidsvc.dll",L"fiv_adapter.dll",L"FireFiveAvatar.exe",L"Windows.Security.Authentication.OnlineId.dll",L"Windows.Security.Authentication.OnlineId.dll"};
+#define COUNT_OF(array) (sizeof(array)/sizeof((array)[0]))
+_Static_assert(COUNT_OF(names32)==COUNT_OF(payloads32),"x86 payload and target counts differ");
+_Static_assert(COUNT_OF(names64)==COUNT_OF(payloads64),"x64 payload and target counts differ");
+_Static_assert(COUNT_OF(names64)==FILES_MAX,"x64 targets must fit the rollback state");
+_Static_assert(COUNT_OF(names32)<=FILES_MAX,"x86 targets must fit the rollback state");
 static const WCHAR *const *names=names32;
 static const WCHAR warning_text[]=L"This patch is experimental. Some apps and account features may not work.";
 static HINSTANCE instance;
@@ -77,6 +82,7 @@ static HANDLE operation_mutex;
 
 #ifdef MSACC_UNIT_TEST
 static BOOL test_service_running=TRUE,test_fail_start,test_fail_config_replace;
+static DWORD test_service_start_type=SERVICE_DEMAND_START;
 static BOOL test_refresh_config_on_start;
 static WCHAR test_refresh_config_source[MAX_PATH];
 static DWORD test_stop_calls,test_writes,test_fail_after_write,test_snapshot_captures;
@@ -96,7 +102,7 @@ static BOOL join_path(WCHAR out[MAX_PATH],const WCHAR *a,const WCHAR *b){
     if(lstrlenW(a)+lstrlenW(b)+2>=MAX_PATH)return fail(L"Path length",ERROR_BUFFER_OVERFLOW);
     lstrcpyW(out,a);lstrcatW(out,L"\\");lstrcatW(out,b);return TRUE;
 }
-static void select_payloads(void){names=native64?names64:names32;payloads=native64?payloads64:payloads32;original_payload=native64?&original64:&original32;file_count=native64?5:3;}
+static void select_payloads(void){names=native64?names64:names32;payloads=native64?payloads64:payloads32;original_payload=native64?&original64:&original32;file_count=native64?COUNT_OF(payloads64):COUNT_OF(payloads32);}
 static BOOL is_onlineid(DWORD i){return native64?(i==3||i==4):i==2;}
 static const Payload *stock_onlineid(DWORD i){return native64&&i==3?&onlineid_original64:&onlineid_original32;}
 static BOOL target_path(DWORD i,WCHAR out[MAX_PATH]){
@@ -300,25 +306,51 @@ done:if(updated)LocalFree(updated);if(descriptor)LocalFree(descriptor);if(!ok)Se
 #include "atomic_targets.h"
 #include "config_patch.h"
 
+#ifndef MSACC_UNIT_TEST
+static BOOL service_status(SC_HANDLE service,SERVICE_STATUS_PROCESS *status){
+    DWORD needed;
+    return QueryServiceStatusEx(service,SC_STATUS_PROCESS_INFO,(BYTE *)status,sizeof(*status),&needed);
+}
+static BOOL wait_service_stable(SC_HANDLE service,SERVICE_STATUS_PROCESS *status){
+    DWORD start=GetTickCount();
+    do{
+        if(!service_status(service,status))return FALSE;
+        if(status->dwCurrentState!=SERVICE_START_PENDING&&status->dwCurrentState!=SERVICE_STOP_PENDING)return TRUE;
+        Sleep(150);
+    }while((DWORD)(GetTickCount()-start)<30000);
+    SetLastError(ERROR_SERVICE_REQUEST_TIMEOUT);
+    return FALSE;
+}
+#endif
 static BOOL service_info(BOOL *running,DWORD *start_type){
 #ifdef MSACC_UNIT_TEST
-    *running=test_service_running;*start_type=SERVICE_DEMAND_START;return TRUE;
+    *running=test_service_running;*start_type=test_service_start_type;return TRUE;
 #else
-    SC_HANDLE manager=NULL,service=NULL;SERVICE_STATUS_PROCESS status;DWORD needed=0;QUERY_SERVICE_CONFIGW *config=NULL;BOOL ok=FALSE;
+    SC_HANDLE manager=NULL,service=NULL;SERVICE_STATUS_PROCESS status;DWORD needed=0;
+    QUERY_SERVICE_CONFIGW *config=NULL;BOOL ok=FALSE;
     manager=OpenSCManagerW(NULL,NULL,SC_MANAGER_CONNECT);if(!manager)goto done;
     service=OpenServiceW(manager,L"wlidsvc",SERVICE_QUERY_STATUS|SERVICE_QUERY_CONFIG);if(!service)goto done;
-    if(!QueryServiceStatusEx(service,SC_STATUS_PROCESS_INFO,(BYTE *)&status,sizeof(status),&needed))goto done;
+    if(!wait_service_stable(service,&status))goto done;
     if(status.dwCurrentState!=SERVICE_RUNNING&&status.dwCurrentState!=SERVICE_STOPPED){SetLastError(ERROR_SERVICE_CANNOT_ACCEPT_CTRL);goto done;}
-    QueryServiceConfigW(service,NULL,0,&needed);if(!needed||needed>65536)goto done;
-    config=(QUERY_SERVICE_CONFIGW *)HeapAlloc(GetProcessHeap(),0,needed);if(!config)goto done;
+    if(QueryServiceConfigW(service,NULL,0,&needed)||GetLastError()!=ERROR_INSUFFICIENT_BUFFER||needed<sizeof(*config)||needed>65536)goto done;
+    config=(QUERY_SERVICE_CONFIGW *)HeapAlloc(GetProcessHeap(),0,needed);
+    if(!config){SetLastError(ERROR_NOT_ENOUGH_MEMORY);goto done;}
     if(!QueryServiceConfigW(service,config,needed,&needed))goto done;
     *running=status.dwCurrentState==SERVICE_RUNNING;*start_type=config->dwStartType;ok=TRUE;
-done:{DWORD error=GetLastError();if(config)HeapFree(GetProcessHeap(),0,config);if(service)CloseServiceHandle(service);if(manager)CloseServiceHandle(manager);return ok?TRUE:fail(L"Read wlidsvc status",error);}
+done:{
+    DWORD error=GetLastError();
+    if(config)HeapFree(GetProcessHeap(),0,config);
+    if(service)CloseServiceHandle(service);
+    if(manager)CloseServiceHandle(manager);
+    if(!ok){fail(L"Read wlidsvc status",error);return FALSE;}
+    return TRUE;
+}
 #endif
 }
 static BOOL service_change(BOOL running){
 #ifdef MSACC_UNIT_TEST
     if(running&&test_fail_start){test_fail_start=FALSE;return fail(L"Synthetic service-start failure",ERROR_SERVICE_REQUEST_TIMEOUT);}
+    if(running&&!test_service_running&&test_service_start_type==SERVICE_DISABLED)return fail(L"Start wlidsvc",ERROR_SERVICE_DISABLED);
     if(running&&test_refresh_config_on_start){
         BYTE sha[32];test_refresh_config_on_start=FALSE;
         if(!hash_file(test_refresh_config_source,sha)||!copy_file_verified(test_refresh_config_source,config_target,FALSE,FALSE,sha))return fail(L"Synthetic native config refresh",GetLastError());
@@ -326,33 +358,55 @@ static BOOL service_change(BOOL running){
     if(!running&&test_service_running)test_stop_calls++;
     test_service_running=running;return TRUE;
 #else
-    SC_HANDLE manager=NULL,service=NULL;SERVICE_STATUS_PROCESS status;SERVICE_STATUS ignored;DWORD got,start;BOOL ok=FALSE;
+    SC_HANDLE manager=NULL,service=NULL;SERVICE_STATUS_PROCESS status;SERVICE_STATUS ignored;
+    const WCHAR *operation=running?L"Start wlidsvc":L"Stop wlidsvc";
+    DWORD target=running?SERVICE_RUNNING:SERVICE_STOPPED;BOOL ok=FALSE;
     manager=OpenSCManagerW(NULL,NULL,SC_MANAGER_CONNECT);if(!manager)goto done;
-    service=OpenServiceW(manager,L"wlidsvc",SERVICE_QUERY_STATUS|SERVICE_START|SERVICE_STOP);if(!service)goto done;
-    if(!QueryServiceStatusEx(service,SC_STATUS_PROCESS_INFO,(BYTE *)&status,sizeof(status),&got))goto done;
-    if(status.dwCurrentState==(running?SERVICE_RUNNING:SERVICE_STOPPED)){ok=TRUE;goto done;}
-    if(running){if(!StartServiceW(service,0,NULL)&&GetLastError()!=ERROR_SERVICE_ALREADY_RUNNING)goto done;ok=TRUE;goto done;}
-    else if(!ControlService(service,SERVICE_CONTROL_STOP,&ignored)&&GetLastError()!=ERROR_SERVICE_NOT_ACTIVE)goto done;
-    start=GetTickCount();
-    do{
-        if(!QueryServiceStatusEx(service,SC_STATUS_PROCESS_INFO,(BYTE *)&status,sizeof(status),&got))goto done;
-        if(status.dwCurrentState==(running?SERVICE_RUNNING:SERVICE_STOPPED)){ok=TRUE;break;}
-        if(running&&status.dwCurrentState==SERVICE_STOPPED){
-            DWORD error=status.dwWin32ExitCode;
-            if(error==ERROR_SERVICE_SPECIFIC_ERROR){
-                wsprintfW(service_failure_stage,L"Start wlidsvc: service HRESULT 0x%08lX",status.dwServiceSpecificExitCode);
-            }else{
-                wsprintfW(service_failure_stage,L"Start wlidsvc: stopped, exit 0x%08lX",error);
-            }
-            if(!error)error=ERROR_PROCESS_ABORTED;
-            if(service)CloseServiceHandle(service);if(manager)CloseServiceHandle(manager);
-            return fail(service_failure_stage,error);
+    service=OpenServiceW(manager,L"wlidsvc",SERVICE_QUERY_STATUS|(running?SERVICE_START:SERVICE_STOP));if(!service)goto done;
+    if(!wait_service_stable(service,&status))goto done;
+    if(status.dwCurrentState==target){ok=TRUE;goto done;}
+    if(running){
+        if(!StartServiceW(service,0,NULL)&&GetLastError()!=ERROR_SERVICE_ALREADY_RUNNING)goto done;
+    }else if(!ControlService(service,SERVICE_CONTROL_STOP,&ignored)&&GetLastError()!=ERROR_SERVICE_NOT_ACTIVE)goto done;
+    if(!wait_service_stable(service,&status))goto done;
+    if(status.dwCurrentState==target){ok=TRUE;goto done;}
+    if(running&&status.dwCurrentState==SERVICE_STOPPED){
+        DWORD error=status.dwWin32ExitCode;
+        if(error==ERROR_SERVICE_SPECIFIC_ERROR){
+            wsprintfW(service_failure_stage,L"Start wlidsvc: service HRESULT 0x%08lX",status.dwServiceSpecificExitCode);
+        }else{
+            wsprintfW(service_failure_stage,L"Start wlidsvc: stopped, exit 0x%08lX",error);
         }
-        Sleep(150);
-    }while((DWORD)(GetTickCount()-start)<30000);
-    if(!ok)SetLastError(ERROR_SERVICE_REQUEST_TIMEOUT);
-done:{DWORD error=GetLastError();if(service)CloseServiceHandle(service);if(manager)CloseServiceHandle(manager);return ok?TRUE:fail(running?L"Start wlidsvc":L"Stop wlidsvc",error);}
+        operation=service_failure_stage;
+        SetLastError(error?error:ERROR_PROCESS_ABORTED);
+    }else SetLastError(ERROR_SERVICE_CANNOT_ACCEPT_CTRL);
+done:{
+    DWORD error=GetLastError();if(service)CloseServiceHandle(service);if(manager)CloseServiceHandle(manager);
+    return ok?TRUE:fail(operation,error);
+}
 #endif
+}
+static BOOL restore_service(const Snapshot *snapshot){
+    BOOL running;DWORD type;
+    if(!service_info(&running,&type))return FALSE;
+    if(type!=snapshot->start_type){
+#ifdef MSACC_UNIT_TEST
+        test_service_start_type=snapshot->start_type;
+#else
+        SC_HANDLE manager=OpenSCManagerW(NULL,NULL,SC_MANAGER_CONNECT),service=NULL;
+        if(manager)service=OpenServiceW(manager,L"wlidsvc",SERVICE_CHANGE_CONFIG);
+        BOOL changed=service&&ChangeServiceConfigW(service,SERVICE_NO_CHANGE,snapshot->start_type,
+            SERVICE_NO_CHANGE,NULL,NULL,NULL,NULL,NULL,NULL,NULL);
+        DWORD error=GetLastError();
+        if(service)CloseServiceHandle(service);
+        if(manager)CloseServiceHandle(manager);
+        if(!changed)return fail(L"Restore wlidsvc startup type",error);
+#endif
+    }
+    BOOL expected=snapshot->service_running!=0;
+    if(!service_change(expected)||!service_info(&running,&type))return FALSE;
+    if(running!=expected||type!=snapshot->start_type)return fail(L"Verify restored wlidsvc configuration",ERROR_INVALID_DATA);
+    return TRUE;
 }
 static BOOL capture_file_meta(const WCHAR *directory,DWORD i,FileMeta *meta){
     WCHAR target[MAX_PATH],backup[MAX_PATH],security[MAX_PATH];DWORD a;BYTE *sd=NULL;DWORD sd_size=0;
@@ -389,6 +443,9 @@ static BOOL capture_snapshot(const WCHAR *directory,Snapshot *snapshot){
 static BOOL validate_snapshot(const WCHAR *directory,const Snapshot *snapshot){
     WCHAR path[MAX_PATH];BYTE *sd=NULL;
     if(snapshot->count!=file_count&&snapshot->count!=(native64?3u:2u))return fail(L"Backup architecture/count mismatch",ERROR_INVALID_DATA);
+    if(snapshot->service_running>1||
+       (snapshot->start_type!=SERVICE_AUTO_START&&snapshot->start_type!=SERVICE_DEMAND_START&&snapshot->start_type!=SERVICE_DISABLED))
+        return fail(L"Invalid backed-up wlidsvc configuration",ERROR_INVALID_DATA);
     for(DWORD i=0;i<snapshot->count;i++)if(snapshot->files[i].exists){
         const FileMeta *meta=&snapshot->files[i];
         if(!meta_path(directory,i,FALSE,path)||!file_matches(path,meta->sha)||!meta->security_bytes||meta->security_bytes>65536)return fail(L"Backup hash validation",ERROR_INVALID_DATA);
@@ -427,18 +484,7 @@ static BOOL accepted_config(const BYTE prepared_sha[32]){
      * routes authentication to FireFive independently of config host names. */
     return equal_bytes(actual,prepared_sha,32)||equal_bytes(actual,native_signed_config_sha,32);
 }
-static BOOL set_firefive_login_url(void){
-#ifdef MSACC_UNIT_TEST
-    return TRUE;
-#else
-    HKEY key=NULL;const WCHAR value[]=L"https://firefive.hienob.ir";
-    REGSAM view=native64?KEY_WOW64_64KEY:0;
-    LONG e=RegCreateKeyExW(HKEY_LOCAL_MACHINE,L"Software\\Microsoft\\IdentityCRL",0,NULL,0,KEY_SET_VALUE|view,NULL,&key,NULL);
-    if(e!=ERROR_SUCCESS)return fail(L"Set FireFive account endpoint",(DWORD)e);
-    e=RegSetValueExW(key,L"LoginUrl",0,REG_SZ,(const BYTE *)value,(DWORD)((lstrlenW(value)+1)*sizeof(WCHAR)));
-    RegCloseKey(key);return e==ERROR_SUCCESS?TRUE:fail(L"Set FireFive account endpoint",(DWORD)e);
-#endif
-}
+#include "installer_registry.h"
 static BOOL verify_started_install(const BYTE prepared_sha[32]){
     WCHAR target[MAX_PATH];
     for(DWORD i=0;i<file_count;i++)if(!target_path(i,target)||!file_matches(target,payloads[i].sha)){
@@ -465,12 +511,49 @@ static int check_current_install(void){
         if(!accepted)return 0;
     }
     stage(L"Checking the account service");
-    if(!service_change(TRUE)||!verify_started_install(sha))return -1;
-    return 1;
+    BOOL running;DWORD type;
+    if(!service_info(&running,&type))return -1;
+    if(!running)return 0;
+    int endpoint=endpoint_is_current();
+    if(endpoint!=1)return endpoint;
+    return verify_started_install(sha)?1:-1;
+}
+/* A stock service with different version-resource bytes or an overlay is
+ * compatible only when its loader headers and all other sections match the
+ * pinned Windows 8.1 image. Never load the target DLL to inspect it. */
+static BOOL file_region_matches(HANDLE file,DWORD offset,const BYTE *expected,DWORD size){
+    BYTE buffer[4096];LARGE_INTEGER position;position.QuadPart=offset;
+    if(!SetFilePointerEx(file,position,NULL,FILE_BEGIN))return FALSE;
+    while(size){
+        DWORD got,chunk=size>sizeof(buffer)?sizeof(buffer):size;
+        if(!ReadFile(file,buffer,chunk,&got,NULL)||got!=chunk||!equal_bytes(buffer,expected,chunk))return FALSE;
+        size-=chunk;expected+=chunk;
+    }
+    return TRUE;
+}
+static BOOL compatible_stock_service(HANDLE file,const IMAGE_DOS_HEADER *dos,const IMAGE_FILE_HEADER *header){
+    const BYTE *stock=NULL;DWORD bytes=0,header_bytes;
+    if(!resource_bytes(original_payload,&stock,&bytes))return FALSE;
+    DWORD sections=(DWORD)dos->e_lfanew+sizeof(DWORD)+sizeof(*header)+header->SizeOfOptionalHeader;
+    header_bytes=sections+header->NumberOfSections*sizeof(IMAGE_SECTION_HEADER);
+    if(!header->NumberOfSections||header_bytes>bytes||!file_region_matches(file,0,stock,header_bytes))return FALSE;
+    for(DWORD i=0;i<header->NumberOfSections;i++){
+        IMAGE_SECTION_HEADER section;
+        copy_bytes(&section,stock+sections+i*sizeof(section),sizeof(section));
+        DWORD offset=section.PointerToRawData,size=section.SizeOfRawData;
+        if(!size)continue;
+        if(offset>bytes||size>bytes-offset)return FALSE;
+        if(equal_bytes(section.Name,".rsrc\0\0",IMAGE_SIZEOF_SHORT_NAME)&&
+           !(section.Characteristics&(IMAGE_SCN_MEM_EXECUTE|IMAGE_SCN_MEM_WRITE))){
+            LARGE_INTEGER length;
+            if(!GetFileSizeEx(file,&length)||length.QuadPart<(LONGLONG)offset+size)return FALSE;
+        }else if(!file_region_matches(file,offset,stock+offset,size))return FALSE;
+    }
+    return TRUE;
 }
 static BOOL validate_input_main(void){
     WCHAR target[MAX_PATH];BYTE hash[32];IMAGE_DOS_HEADER dos={0};DWORD got,signature;IMAGE_FILE_HEADER header;WORD magic;LARGE_INTEGER offset;
-    if(!target_path(0,target)||!hash_file(target,hash))return fail(L"Reading installed wlidsvc.dll",GetLastError());
+    if(!target_path(0,target)||!no_reparse(target,FALSE)||!hash_file(target,hash))return fail(L"Reading installed wlidsvc.dll",GetLastError());
     HANDLE file=open_native(target,GENERIC_READ,FILE_SHARE_READ,OPEN_EXISTING,NULL);
     if(file==INVALID_HANDLE_VALUE)return fail(L"Reading installed wlidsvc.dll",GetLastError());
     BOOL valid=ReadFile(file,&dos,sizeof(dos),&got,NULL)&&got==sizeof(dos)&&dos.e_magic==IMAGE_DOS_SIGNATURE&&dos.e_lfanew>=(LONG)sizeof(dos)&&dos.e_lfanew<(LONG)FILE_CAP;
@@ -478,8 +561,15 @@ static BOOL validate_input_main(void){
     valid=valid&&SetFilePointerEx(file,offset,NULL,FILE_BEGIN)&&ReadFile(file,&signature,sizeof(signature),&got,NULL)&&got==sizeof(signature)&&signature==IMAGE_NT_SIGNATURE;
     valid=valid&&ReadFile(file,&header,sizeof(header),&got,NULL)&&got==sizeof(header)&&header.Machine==(native64?IMAGE_FILE_MACHINE_AMD64:IMAGE_FILE_MACHINE_I386)&&(header.Characteristics&IMAGE_FILE_DLL)&&header.SizeOfOptionalHeader>=sizeof(magic);
     valid=valid&&ReadFile(file,&magic,sizeof(magic),&got,NULL)&&got==sizeof(magic)&&magic==(native64?IMAGE_NT_OPTIONAL_HDR64_MAGIC:IMAGE_NT_OPTIONAL_HDR32_MAGIC);
+    BOOL known=FALSE;
+    if(valid){
+        known=equal_bytes(hash,original_payload->sha,32)||equal_bytes(hash,payloads[0].sha,32)||
+            equal_bytes(hash,native64?previous_patched64_sha:previous_patched32_sha,32)||
+            (!native64&&equal_bytes(hash,legacy_patched32_sha,32))||compatible_stock_service(file,&dos,&header);
+    }
     CloseHandle(file);
-    return valid?TRUE:fail(L"wlidsvc.dll must be a readable DLL matching the selected x86/x64 architecture",ERROR_BAD_EXE_FORMAT);
+    if(!valid)return fail(L"wlidsvc.dll must be a readable DLL matching the selected x86/x64 architecture",ERROR_BAD_EXE_FORMAT);
+    return known?TRUE:fail(L"Unsupported wlidsvc.dll build; no files changed",ERROR_REVISION_MISMATCH);
 }
 static BOOL known_prior_onlineid(DWORD index,const BYTE *hash){
     static const BYTE prior32[32]={0x2f,0x96,0xfb,0xc2,0x43,0xee,0x97,0xff,0x27,0x17,0xef,0xc8,0x06,0x69,0x14,0xd5,0xf7,0x1a,0x50,0xfc,0x02,0x55,0x7d,0xd0,0xc6,0x57,0xc8,0x77,0xd5,0x5b,0x56,0x1c};
@@ -493,7 +583,7 @@ static BOOL validate_input_onlineid(void){
         if(!target_path(i,path)||!no_reparse(path,FALSE)||!hash_file(path,hash))return fail(L"Read Windows account API",GetLastError());
         if(!equal_bytes(hash,stock_onlineid(i)->sha,32)&&!equal_bytes(hash,payloads[i].sha,32)&&!known_prior_onlineid(i,hash)){
             lstrcpynW(failure_target,native64&&i==4?L"SysWOW64\\Windows.Security.Authentication.OnlineId.dll":names[i],64);
-            /* Unknown OnlineId.dll build (e.g. Windows 11): accept and patch anyway */
+            return fail(L"Unsupported Windows account API build; no files changed",ERROR_REVISION_MISMATCH);
         }
     }
     return TRUE;
@@ -510,7 +600,7 @@ static BOOL new_original_state(WCHAR id[33],State *state){
     WCHAR directory[MAX_PATH],undo[MAX_PATH],previous[MAX_PATH];const BYTE *bytes;DWORD size;
     if(!validate_input_main()||!secure_directory(backup_root)||!random_id(id)||!generation_path(id,directory)||!secure_directory(directory))return FALSE;
     zero_bytes(state,sizeof(*state));copy_bytes(state->magic,"MSACC010",8);state->version=STATE_VERSION;state->architecture=native64?64:32;
-    if(!capture_snapshot(directory,&state->original)||!state->original.files[0].exists)return FALSE;
+    if(!capture_snapshot(directory,&state->original)||!state->original.files[0].exists||!save_endpoint(directory))return FALSE;
     if(!join_path(undo,directory,L"undo-wlidsvc.dll"))return FALSE;
     const BYTE *prior=state->original.files[0].sha;
     if(equal_bytes(prior,payloads[0].sha,32)||equal_bytes(prior,native64?previous_patched64_sha:previous_patched32_sha,32)||(!native64&&equal_bytes(prior,legacy_patched32_sha,32))){
@@ -526,13 +616,16 @@ static BOOL new_original_state(WCHAR id[33],State *state){
 }
 static BOOL begin_operation(const WCHAR *id,State *state,DWORD phase){
     WCHAR directory[MAX_PATH];state->previous_phase=state->phase;copy_bytes(state->previous_installed,state->installed,sizeof(state->installed));
-    if(!random_id(state->operation_id)||!generation_path(state->operation_id,directory)||!secure_directory(directory)||!capture_snapshot(directory,&state->operation)||!capture_config(directory,FALSE))return FALSE;
+    if(!random_id(state->operation_id)||!generation_path(state->operation_id,directory)||!secure_directory(directory)||!capture_snapshot(directory,&state->operation)||!capture_config(directory,FALSE)||!save_endpoint(directory))return FALSE;
     state->phase=phase;
     if(!write_state(id,state)||!write_active(id))return fail(L"Writing durable recovery journal",GetLastError());return TRUE;
 }
 static BOOL rollback_operation(const WCHAR *id,State *state){
     WCHAR directory[MAX_PATH];ConfigSnapshot config;
-    if(!generation_path(state->operation_id,directory)||!validate_snapshot(directory,&state->operation)||read_config_snapshot(directory,&config)<0||!service_change(FALSE)||!restore_snapshot(directory,&state->operation)||!restore_config(directory)||!service_change(state->operation.service_running!=0))return FALSE;
+    if(!generation_path(state->operation_id,directory)||!validate_snapshot(directory,&state->operation)||
+       read_config_snapshot(directory,&config)<0||load_endpoint(directory,NULL)<0||!service_change(FALSE)||
+       !restore_snapshot(directory,&state->operation)||!restore_config(directory)||!restore_endpoint(directory)||
+       !restore_service(&state->operation))return FALSE;
     copy_bytes(state->installed,state->previous_installed,sizeof(state->installed));state->phase=state->previous_phase;
     if(state->phase==PH_ACTIVE)return write_state(id,state);return clear_active();
 }
@@ -571,9 +664,8 @@ static BOOL install_patch(void){
     pending=TRUE;
     stage(L"Prepare config");if(!join_path(candidate,operation_directory,L"config-patched.dll")||!build_config_candidate(config_target,candidate,config_sha))goto failed;
     if(existing&&desired_present()&&accepted_config(config_sha)){
-        if(!service_change(TRUE))goto failed;
-        if(!verify_started_install(config_sha))goto failed;
-        state.phase=PH_ACTIVE;stage(L"Commit current patch");if(!write_state(id,&state))goto failed;return TRUE;
+        if(!set_firefive_login_url()||!service_change(TRUE))goto failed;
+        goto verify;
     }
     if(!service_change(FALSE))goto failed;
     if(!matches_snapshot(&state.operation)){fail(L"Files changed after backup",ERROR_INVALID_DATA);goto failed;}
@@ -585,8 +677,13 @@ static BOOL install_patch(void){
     test_writes++;if(test_fail_after_write&&test_writes==test_fail_after_write){test_fail_after_write=0;fail(L"Synthetic configuration write failure",ERROR_WRITE_FAULT);goto failed;}
 #endif
     stage(L"Start wlidsvc");if(!service_change(TRUE))goto failed;
+verify:
     stage(L"Verify installed files");if(!verify_started_install(config_sha))goto failed;
-    if(!service_info(&running,&start_type)||start_type!=state.operation.start_type){fail(L"Post-install service health/startup verification",ERROR_SERVICE_REQUEST_TIMEOUT);goto failed;}
+    if(!service_info(&running,&start_type))goto failed;
+    if(!running||start_type!=state.operation.start_type){
+        fail(L"Post-install service health/startup verification",running?ERROR_INVALID_DATA:ERROR_SERVICE_NOT_ACTIVE);
+        goto failed;
+    }
     for(DWORD i=0;i<file_count;i++)copy_bytes(state.installed[i],payloads[i].sha,32);
     state.phase=PH_ACTIVE;if(!write_state(id,&state)){fail(L"Committing installation state",GetLastError());goto failed;}
     return TRUE;
@@ -598,11 +695,13 @@ failed:
     return FALSE;
 }
 static BOOL revert_patch(void){
-    State state;WCHAR id[33],directory[MAX_PATH],operation_directory[MAX_PATH],undo[MAX_PATH],target[MAX_PATH],security[MAX_PATH];BOOL running;DWORD start_type;stage(L"Read revert state");int existing=read_active(id,&state);
+    State state;WCHAR id[33],directory[MAX_PATH],operation_directory[MAX_PATH],undo[MAX_PATH],target[MAX_PATH],security[MAX_PATH];stage(L"Read revert state");int existing=read_active(id,&state);
     if(existing!=1)return fail(L"No valid MS Acc Reviver backup state",ERROR_INVALID_DATA);
     if(state.phase!=PH_ACTIVE){stage(L"Recover files");return rollback_operation(id,&state)?TRUE:failed_stage();}
     ConfigSnapshot config;
-    if(!generation_path(id,directory)||!validate_snapshot(directory,&state.original)||read_config_snapshot(directory,&config)<0||!join_path(undo,directory,L"undo-wlidsvc.dll")||!file_matches(undo,state.undo_main_sha))return fail(L"Revert backup validation failed; no files changed",ERROR_INVALID_DATA);
+    if(!generation_path(id,directory)||!validate_snapshot(directory,&state.original)||read_config_snapshot(directory,&config)<0||
+       load_endpoint(directory,NULL)<0||!join_path(undo,directory,L"undo-wlidsvc.dll")||!file_matches(undo,state.undo_main_sha))
+        return fail(L"Revert backup validation failed; no files changed",ERROR_INVALID_DATA);
     stage(L"Save revert journal");if(!begin_operation(id,&state,PH_REVERT)||!generation_path(state.operation_id,operation_directory))return failed_stage();
     if(!service_change(FALSE)||!matches_snapshot(&state.operation)){fail(L"Service stop or pre-revert file identity changed",GetLastError());goto failed;}
     for(DWORD i=0;i<state.original.count;i++){
@@ -616,7 +715,7 @@ static BOOL revert_patch(void){
         }else if(a!=INVALID_FILE_ATTRIBUTES&&!remove_target_preserving_links(target)){fail(L"Removing introduced companion",GetLastError());goto failed;}
     }
     if(!restore_config(directory)){fail(L"Restoring exact pre-install PPCRL configuration",GetLastError());goto failed;}
-    if(!service_change(state.original.service_running!=0)||!service_info(&running,&start_type)||running!=(state.original.service_running!=0)||start_type!=state.original.start_type){fail(L"Restoring original wlidsvc service state",GetLastError());goto failed;}
+    if(!restore_endpoint(directory)||!restore_service(&state.original))goto failed;
     if(!clear_active()){fail(L"Committing revert state",GetLastError());goto failed;}
     return TRUE;
 failed:{failed_stage();const WCHAR *saved_stage=failure_stage;DWORD saved_code=failure_code;WCHAR saved_target[64];lstrcpyW(saved_target,failure_target);
@@ -646,7 +745,7 @@ static BOOL supported_system(void){
     zero_bytes(&version,sizeof(version));version.dwOSVersionInfoSize=sizeof(version);
     if(!rtl||rtl((PRTL_OSVERSIONINFOW)&version)!=0)return FALSE;
     /* Windows 8.1: MajorVersion=6, MinorVersion=3 */
-    if(version.dwMajorVersion!=6||version.dwMinorVersion!=3)return FALSE;
+    if(version.dwMajorVersion!=6||version.dwMinorVersion!=3||version.dwBuildNumber!=9600||version.wProductType!=VER_NT_WORKSTATION)return FALSE;
     GetNativeSystemInfo(&system);if(system.wProcessorArchitecture!=PROCESSOR_ARCHITECTURE_AMD64&&system.wProcessorArchitecture!=PROCESSOR_ARCHITECTURE_INTEL)return FALSE;
     native64=system.wProcessorArchitecture==PROCESSOR_ARCHITECTURE_AMD64;select_payloads();
     if(!IsWow64Process(GetCurrentProcess(),&redirected))return FALSE;wow64=redirected;
@@ -654,7 +753,8 @@ static BOOL supported_system(void){
     restore_redirection=(RestoreRedirectionFn)(void *)GetProcAddress(kernel,"Wow64RevertWow64FsRedirection");
     if(wow64&&(!disable_redirection||!restore_redirection))return FALSE;
     WCHAR windows[MAX_PATH],program_data[MAX_PATH];
-    if(!GetWindowsDirectoryW(windows,MAX_PATH)||!join_path(system_directory,windows,L"System32"))return FALSE;
+    const UINT length=GetWindowsDirectoryW(windows,MAX_PATH);
+    if(!length||length>=MAX_PATH||!join_path(system_directory,windows,L"System32"))return FALSE;
     if(native64&&!join_path(wow_system_directory,windows,L"SysWOW64"))return FALSE;
     if(FAILED(SHGetFolderPathW(NULL,CSIDL_COMMON_APPDATA,NULL,SHGFP_TYPE_CURRENT,program_data))||!join_path(backup_root,program_data,L"MSAccReviver")||!join_path(config_target,program_data,L"Microsoft\\IdentityCRL\\production\\ppcrlconfig600.dll"))return FALSE;
     return TRUE;
@@ -703,66 +803,20 @@ static void save_failure_report(void){
     if(count>1&&trusted_directory(backup_root)&&join_path(path,backup_root,L"last-error.txt"))write_bytes(path,(const BYTE *)utf8,(DWORD)count-1,FALSE,TRUE);
     failure_stage=saved;failure_code=code;lstrcpyW(failure_target,target);SetLastError(code);
 }
-/* Helper: Apply patched config for new Windows accounts.
- * After system DLLs are patched, ensure the new account can access
- * the FireFive-authenticated sign-in path by replicating the
- * necessary registry state from the original account. */
-static void apply_new_account_patching(WCHAR *current_sid){
-    /* Set the Microsoft Account Sign-in Assistant service to start automatically,
-     * so it's available to all user profiles, not just the one where install ran. */
-    HKEY hkey;
-    WCHAR service_path[512];
-    WCHAR system_dir[MAX_PATH];
-    DWORD start_val=2; /* Automatic */
-    DWORD patched_val=1; /* SystemPatched marker */
-    if(GetSystemDirectoryW(system_dir,MAX_PATH)){
-        wsprintfW(service_path,L"system32\\wlidsvc.dll");
-        /* Actually the patched DLL is in the installer payloads dir, but since
-         * the first install already replaced the system DLL, we just need to
-         * ensure the service is configured to use it and start automatically. */
-        /* Set the service to start automatically so new accounts can access it */
-        RegOpenKeyExW(HKEY_LOCAL_MACHINE,L"SYSTEM\\CurrentControlSet\\Services\\wlidsvc",0,KEY_ALL_ACCESS,&hkey);
-        if(hkey){
-            /* Set Start value to 2 (Automatic) */
-            RegSetValueExW(hkey,L"Start",0,REG_DWORD,(CONST BYTE*)&start_val,sizeof(DWORD));
-            RegCloseKey(hkey);
-        }
-    }
-    /* Ensure FireFive endpoint is set for this machine/account context. */
-    set_firefive_login_url();
-    /* Also write a marker so future runs know the system is already patched */
-    RegCreateKeyExW(HKEY_LOCAL_MACHINE,L"Software\\Microsoft\\MSAccReviver",0,NULL,0,KEY_WRITE,NULL,&hkey,NULL);
-    RegSetValueExW(hkey,L"SystemPatched",0,REG_DWORD,(CONST BYTE*)&patched_val,sizeof(DWORD));
-    RegCloseKey(hkey);
-    /* Write a per-account marker keyed by the current user's SID so the
-     * installer can detect this account as patched and skip re-patching. */
-    if(current_sid){
-        WCHAR sid_key[MAX_PATH];
-        wsprintfW(sid_key,L"Software\\Microsoft\\MSAccReviver\\Account\\%s",current_sid);
-        HKEY sid_hkey;
-        RegCreateKeyExW(HKEY_LOCAL_MACHINE,sid_key,0,NULL,0,KEY_WRITE,NULL,&sid_hkey,NULL);
-        RegSetValueExW(sid_hkey,L"Patched",0,REG_DWORD,(CONST BYTE*)&patched_val,sizeof(DWORD));
-        RegSetValueExW(sid_hkey,L"FireFivePatched",0,REG_DWORD,(CONST BYTE*)&patched_val,sizeof(DWORD));
-        RegCloseKey(sid_hkey);
-    }
+static DWORD account_marker_error;
+
+static BOOL signin_error_text(WCHAR *text,DWORD capacity,DWORD outcome,DWORD code){
+    static const WCHAR hex[]=L"0123456789ABCDEF";
+    WCHAR number[]=L"0x00000000";
+    if(!capacity)return FALSE;
+    text[0]=0;
+    for(DWORD i=0;i<8;i++)number[9-i]=hex[(code>>(i*4))&15];
+    const WCHAR *description=outcome==SIGNIN_VERIFICATION_FAILED?
+        L"Files installed. Windows could not verify the FireFive account after sign-in.":
+        L"Files installed, but FireFive sign-in failed.";
+    return append_wide(text,capacity,description)&&append_wide(text,capacity,L"\r\n\r\nError code: ")&&
+        append_wide(text,capacity,number)&&append_wide(text,capacity,L".\r\n\r\nRun Install again to retry the sign-in.");
 }
-/* Helper: Get current user SID into a string for registry key lookup */
-DWORD get_current_user_sid(WCHAR *sid_buf,DWORD buf_size){
-    HANDLE token=NULL;TOKEN_USER *user=NULL;LPWSTR string_sid=NULL;DWORD needed=0,result=ERROR_INVALID_DATA;
-    if(!sid_buf||buf_size<2)return ERROR_INSUFFICIENT_BUFFER;
-    sid_buf[0]=0;
-    if(!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token)){result=GetLastError();goto done;}
-    if(!GetTokenInformation(token,TokenUser,NULL,0,&needed)&&GetLastError()!=ERROR_INSUFFICIENT_BUFFER){result=GetLastError();goto done;}
-    if(!needed){result=ERROR_INVALID_DATA;goto done;}
-    user=(TOKEN_USER*)LocalAlloc(LMEM_FIXED,needed);if(!user){result=ERROR_NOT_ENOUGH_MEMORY;goto done;}
-    if(!GetTokenInformation(token,TokenUser,user,needed,&needed)){result=GetLastError();goto done;}
-    if(!ConvertSidToStringSidW(user->User.Sid,&string_sid)){result=GetLastError();goto done;}
-    if((DWORD)lstrlenW(string_sid)+1>buf_size){result=ERROR_INSUFFICIENT_BUFFER;goto done;}
-    lstrcpyW(sid_buf,string_sid);result=ERROR_SUCCESS;
-done:
-    if(string_sid)LocalFree(string_sid);if(user)LocalFree(user);if(token)CloseHandle(token);return result;
-}
-static void apply_new_account_patching(WCHAR *current_sid);
 static DWORD WINAPI worker_thread(void *argument){
     BOOL revert=(BOOL)(ULONG_PTR)argument,ok=FALSE;DWORD wait;
     stage(L"Deployment lock");
@@ -772,37 +826,19 @@ static DWORD WINAPI worker_thread(void *argument){
     if(wait!=WAIT_OBJECT_0&&wait!=WAIT_ABANDONED){fail(L"Another copy of the installer is running",ERROR_BUSY);goto done;}
     mutex_owned=TRUE;
     if(!set_privilege(SE_TAKE_OWNERSHIP_NAME)||!set_privilege(SE_RESTORE_NAME)){fail(L"Administrator access is required",ERROR_PRIVILEGE_NOT_HELD);goto done;}
-    signin_outcome=SIGNIN_SKIPPED;signin_error=0;
+    signin_outcome=SIGNIN_SKIPPED;signin_error=0;account_marker_error=0;
     ok=revert?revert_patch():install_patch();
-    /* NEW: Account detection and auto-patching for new accounts */
     if(ok&&!revert){
-        stage(L"Detect account state");
-        /* Get current user SID as a string (not raw TOKEN_USER bytes). */
-        WCHAR current_sid[184];
-        if(get_current_user_sid(current_sid,184)==ERROR_SUCCESS){
-            /* Check if this SID already has FireFive patching applied */
-            WCHAR reg_path[512];wsprintfW(reg_path,L"Software\\Microsoft\\MSAccReviver\\Account\\%s",current_sid);
-            HKEY hkey=NULL;
-            LONG result=RegOpenKeyExW(HKEY_LOCAL_MACHINE,reg_path,0,KEY_READ,&hkey);
-            if(result==ERROR_SUCCESS)RegCloseKey(hkey);
-            if(result==ERROR_FILE_NOT_FOUND){
-                /* New account - apply patched config from original account */
-                /* Find original account's patched config and replicate */
-                apply_new_account_patching(current_sid);
-            }
+        InteractiveAccount interactive;
+        zero_bytes(&interactive,sizeof(interactive));
+        stage(L"Detect account state");signin_stage=L"account detection";
+        DWORD detected=interactive_account(&interactive);
+        if(detected==ERROR_SUCCESS){
+            account_marker_error=record_account_patch(interactive.sid_text);
+            stage(L"Complete FireFive sign-in");signin_outcome=run_connected_signin(&interactive);
+        }else if(detected!=ERROR_NO_SUCH_LOGON_SESSION){
+            signin_outcome=SIGNIN_FAILED;signin_error=detected;
         }
-    }
-    if(ok&&!revert){stage(L"Complete FireFive sign-in");signin_outcome=run_connected_signin();}
-    /* Post-sign-in verification: check that the FireFive account is actually accessible.
-     * This uses the same logic as connected_account() to confirm the login succeeded. */
-    if(signin_outcome==SIGNIN_UPDATED){
-        signin_outcome=SIGNIN_SKIPPED;/* default if verification fails */
-        /* Quick verification: check if we can detect a FireFive-connected account.
-         * We cannot call connected_account() directly (needs WTS), so we rely on
-         * the child process exit code, but we can at least confirm the outcome. */
-        if(signin_error==0)signin_outcome=SIGNIN_UPDATED;
-        else if(signin_error==ERROR_CANCELLED)signin_outcome=SIGNIN_CANCELED;
-        else signin_outcome=SIGNIN_FAILED;
     }
 done:
     if(!ok)failed_stage();
@@ -839,35 +875,25 @@ static LRESULT CALLBACK window_proc(HWND window,UINT message,WPARAM wparam,LPARA
     if(message==WM_FINISHED){
         busy=FALSE;refresh_ui();
         if(wparam&&!lparam){
-            /* signin_outcome was already verified in the worker thread */
             if(signin_outcome==SIGNIN_UPDATED){
                 SetWindowTextW(status_window,L"Installed. FireFive sign-in updated. Restart Windows to finish.");
-            }
-            else if(signin_outcome==SIGNIN_CANCELED){
+            }else if(signin_outcome==SIGNIN_CANCELED){
                 SetWindowTextW(status_window,L"Installed. Sign-in was canceled. Run Install again to finish it.");
-                MessageBoxW(window,L"The FireFive sign-in was canceled. No changes were made to your account files.",L"MS Acc Reviver",MB_OK|MB_ICONINFORMATION);
+                MessageBoxW(window,L"The FireFive sign-in was canceled.",L"MS Acc Reviver",MB_OK|MB_ICONINFORMATION);
+            }else if(signin_outcome==SIGNIN_FAILED||signin_outcome==SIGNIN_VERIFICATION_FAILED){
+                WCHAR text[256];
+                SetWindowTextW(status_window,signin_outcome==SIGNIN_VERIFICATION_FAILED?
+                    L"Installed. FireFive account verification failed.":L"Installed. FireFive sign-in failed.");
+                MessageBoxW(window,signin_error_text(text,COUNT_OF(text),signin_outcome,signin_error)?text:
+                    L"Files installed, but the FireFive account update could not be completed.",
+                    L"FireFive Sign-In",MB_OK|MB_ICONERROR);
+            }else{
+                SetWindowTextW(status_window,L"Installed. FireFive sign-in skipped. Restart Windows to finish.");
             }
-            else if(signin_outcome==SIGNIN_FAILED){
-                /* Show detailed error - this is where "verify your account" typically appears */
-                WCHAR text[256];wsprintfW(text,L"Files installed, but FireFive sign-in failed.\r\n\r\n");
-                /* Try to give a meaningful error description */
-                if(signin_error==ERROR_CANCELLED){
-                    lstrcatW(text,L"The sign-in was canceled (you closed the sign-in window).");
-                }
-                else if(signin_error==ERROR_ACCESS_DENIED){
-                    lstrcatW(text,L"Access denied. The installer may not be running as Administrator.");
-                }
-                else if(signin_error==GetLastError()){
-                    wsprintfW(text+lstrlenW(text),L"Error code: 0x%08lx. This often means:\r\n• The FireFive account username is invalid\r\n• The sign-in dialog didn't complete\r\n• The account could not be verified after install",signin_error);
-                }
-                else{
-                    lstrcatW(text,L"An unknown error occurred. Try running the installer again as Administrator.");
-                }
-                lstrcatW(text,L"\r\n\r\nRun Install again to retry the sign-in.");
-                MessageBoxW(window,text,L"FireFive Sign-In",MB_OK|MB_ICONERROR);
-            }
-            else{
-                SetWindowTextW(status_window,L"Installed. Restart Windows to finish.");
+            if(account_marker_error){
+                WCHAR text[160];
+                wsprintfW(text,L"The patch is installed, but Windows could not record this account's patch status (error %lu).",account_marker_error);
+                MessageBoxW(window,text,L"MS Acc Reviver",MB_OK|MB_ICONWARNING);
             }
         }
         else if(wparam)MessageBoxW(window,L"Your saved files have been restored. Restart Windows to finish.",L"MS Acc Reviver",MB_OK|MB_ICONINFORMATION);

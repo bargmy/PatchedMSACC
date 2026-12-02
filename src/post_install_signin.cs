@@ -22,6 +22,7 @@ namespace FireFive {
             internal abstract void UpdateNativeIdentity(string name,IntPtr password);
         }
         internal sealed class BadCredentials:Exception {}
+        internal const int VerificationFailed=unchecked((int)0xA004F501u);
         private static void Clear(IntPtr buffer){if(buffer!=IntPtr.Zero)for(int i=0;i<1024;i++)Marshal.WriteByte(buffer,i,0);}
         internal static string CanonicalAccount(string name){
             if(name==null)return null;
@@ -30,8 +31,8 @@ namespace FireFive {
             return Regex.IsMatch(name,@"\A[a-z0-9_.-]{3,32}@firefive\.hienob\.ir\z")?name:null;
         }
         internal static int RunCore(Services services,string expected,string sam,string sid){
-            string account=CanonicalAccount(services.ConnectedAccount(sam,sid));
-            if(account!=null&&account!=CanonicalAccount(expected))return 1;account=CanonicalAccount(expected);
+            string account=CanonicalAccount(expected);
+            if(account==null||CanonicalAccount(services.ConnectedAccount(sam,sid))!=account)return 1;
             IntPtr user=IntPtr.Zero,password=IntPtr.Zero;
             try {
                 user=Marshal.AllocHGlobal(1024);password=Marshal.AllocHGlobal(1024);
@@ -50,8 +51,14 @@ namespace FireFive {
                         // This is the correction, not just an accepted dialog:
                         // install the submitted credential and perform native logon.
                         services.UpdateNativeIdentity(account,password);
-                        return 0;
+                        break;
                     }catch(BadCredentials){Clear(password);error=1326;}
+                }
+                Clear(password);
+                try {
+                    return CanonicalAccount(services.ConnectedAccount(sam,sid))==account?0:VerificationFailed;
+                }catch{
+                    return VerificationFailed;
                 }
             }catch(Exception failure){return Marshal.GetHRForException(failure);}
             finally{
