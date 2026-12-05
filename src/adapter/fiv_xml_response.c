@@ -215,9 +215,9 @@ __declspec(dllexport) CODE HRESULT WINAPI FivMapResponseToNativeXml(
                        (firstName[0] && (!put(&w, "<psf:credProperty Name=\"FirstName\">") ||
                                          !xmlText(&w, firstName) ||
                                          !put(&w, "</psf:credProperty>"))) ||
-                       (firstName[0] && (!put(&w, "<psf:credProperty Name=\"LastName\">") ||
-                                         !xmlText(&w, lastName) ||
-                                         !put(&w, "</psf:credProperty>"))) ||
+                       (lastName[0] && (!put(&w, "<psf:credProperty Name=\"LastName\">") ||
+                                        !xmlText(&w, lastName) ||
+                                        !put(&w, "</psf:credProperty>"))) ||
                        (avatarUrl[0] && (!put(&w, "<psf:credProperty Name=\"UserTileUrl\">") ||
                                          !xmlText(&w, avatarUrl) ||
                                          !put(&w, "</psf:credProperty>"))) ||
