@@ -87,6 +87,9 @@ typedef struct Slot {
 } Slot;
 /* Numeric-only category; called after strict error-envelope parsing. */
 CODE void FivTraceResponseErrorCategory(DWORD category){stageStatus(0x88,(HRESULT)category);}
+/* Shape flags + length of a relogin username the adapter refused (fiv_login.h).
+ * Flags only, never characters. */
+CODE void FivTraceLoginShape(DWORD shape){stageStatus(0x8a,(HRESULT)shape);}
 #ifdef FIV_RESPONSE_DIAGNOSTIC
 CODE void FivTraceDecodeStep(DWORD step,DWORD offset){stageStatus(0xa0,(HRESULT)step);stageStatus(0xa1,(HRESULT)offset);}
 #endif

@@ -360,6 +360,9 @@ static CODE BOOL object(Parser *p, DWORD kind) {
         if((seen&128u)&&(seen&98u)!=98u)return FALSE;
         if((seen&256u)&&(seen&34u)!=34u)return FALSE;
         if (p->hasFirstName != p->hasLastName) return FALSE;
+        /* Names are cosmetic and already validated by validDisplayName(); a
+         * different last name must not fail an otherwise good sign-in (that
+         * leaves the account "unavailable"). */
         return TRUE;
     }
     return seen == (kind == 2 ? 31u : 7u);

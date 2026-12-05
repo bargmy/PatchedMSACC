@@ -18,6 +18,36 @@
 #include <wincrypt.h>
 #include "fiv_ppcrl_policy.h"
 #define CODE __attribute__((section(".fiv")))
+#include "fiv_login.h"
+/* Gibberish relogin recovery: recall the real FireFive email from the
+ * installer-written HKLM\Software\Microsoft\MSAccReviver\FireFiveEmail so a
+ * garbled username Windows relays at relogin can be canonicalised and used
+ * instead of failing closed. */
+static CODE BOOL read_msacc_email(WCHAR *out, DWORD out_cch) {
+    static const REGSAM views[2] = { KEY_WOW64_64KEY, KEY_WOW64_32KEY };
+    DWORD v;
+    if (!out || out_cch==0) return FALSE;
+    out[0]=0;
+    /* The installer writes both views, but a value missing from the first
+     * view that opens must not hide one in the other. */
+    for (v=0; v<2; ++v) {
+        HKEY k; DWORD type=0, bytes=(out_cch-1)*sizeof(WCHAR); LONG r;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\MSAccReviver", 0, KEY_READ|views[v], &k)!=ERROR_SUCCESS) continue;
+        r = RegQueryValueExW(k, L"FireFiveEmail", NULL, &type, (LPBYTE)out, &bytes);
+        RegCloseKey(k);
+        if (r==ERROR_SUCCESS && type==REG_SZ && bytes>=sizeof(WCHAR)) {
+            out[bytes/sizeof(WCHAR)] = 0;  /* guarantee termination */
+            if (out[0]) return TRUE;
+        }
+        out[0]=0;
+    }
+    return FALSE;
+}
+
+
+/* Numeric shape flags of a rejected login (ETW stage 0x8a); defined in fiv_integration.c. */
+void FivTraceLoginShape(DWORD shape);
+BOOL WINAPI FivReadConnectedCallerAccount(WCHAR *, DWORD);
 static const GUID readerId = {0x7279fc81, 0x709d, 0x4095,
     {0xb6, 0x3d, 0x69, 0xfe, 0x4b, 0x0d, 0x90, 0x30}};
 
@@ -33,54 +63,16 @@ static CODE BOOL same(const WCHAR *a, const WCHAR *b) {
     return *a == *b;
 }
 
-/* Remember the real FireFive login when Windows gives us a valid one, so that
- * on relogin, when Windows relays gibberish instead, we can recover it. */
-static CODE BOOL remember_firefive_login(const WCHAR *email) {
-    HKEY key; LONG e;
-    if (!email) return FALSE;
-    e = RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\MSAccReviver", 0, NULL, 0, KEY_SET_VALUE, NULL, &key, NULL);
-    if (e != ERROR_SUCCESS) return FALSE;
-    e = RegSetValueExW(key, L"FireFiveEmail", 0, REG_SZ, (const BYTE *)email, (DWORD)((lstrlenW(email)+1)*sizeof(WCHAR)));
-    RegCloseKey(key);
-    return e == ERROR_SUCCESS;
-}
-
-static CODE BOOL recall_firefive_login(WCHAR *buf, DWORD cap) {
-    HKEY key; LONG e; DWORD type, size = cap*sizeof(WCHAR);
-    if (!buf || cap < 2) return FALSE;
-    buf[0] = 0;
-    e = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\MSAccReviver", 0, KEY_READ, &key);
-    if (e != ERROR_SUCCESS) return FALSE;
-    e = RegQueryValueExW(key, L"FireFiveEmail", 0, &type, (LPBYTE)buf, &size);
-    RegCloseKey(key);
-    if (e != ERROR_SUCCESS) return FALSE;
-    if (size >= sizeof(WCHAR)) buf[(size/sizeof(WCHAR))-1] = 0;
-    return buf[0] != 0;
-}
-
-/* Accept only owned FireFive principal names: lowercase local part (3-32
- * chars: a-z, 0-9, _, ., -) followed by @firefive.hienob.ir. Anything else
- * (session tokens, SIDs, empty values, garbage Windows relays as the
- * username on relogin) is rejected before it ever reaches the network.
- * Sending gibberish to the server produces invalid_credentials and forces
- * account verification; fail closed instead. */
-static CODE BOOL valid_firefive_login(const WCHAR *s) {
-    static const WCHAR suffix[] = L"@firefive.hienob.ir";
-    DWORD n = 0, i;
-    if (!s) return FALSE;
-    while (s[n] && s[n] != L'@') {
-        WCHAR c = s[n];
-        if (!((c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9') ||
-              c == L'_' || c == L'.' || c == L'-') || n >= 32) return FALSE;
-        ++n;
-    }
-    if (n < 3) return FALSE;
-    for (i = 0; ; ++i) {
-        if (s[n + i] != suffix[i]) return FALSE;
-        if (!suffix[i]) break;
-    }
-    return TRUE;
-}
+/* Owned FireFive principal names only (see fiv_login.h). Anything that is not
+ * an owned account name (session tokens, SIDs, empty values, garbage Windows
+ * relays as the username on relogin) is rejected before it reaches the
+ * network: sending it produces invalid_credentials and forces account
+ * verification, so fail closed instead.
+ *
+ * The name is canonicalised first (ASCII case, one MicrosoftAccount\ or
+ * FireFive\ prefix, surrounding blanks). Windows keeps the member name the
+ * user typed or the SAM stored, not necessarily lowercase, and the old
+ * strict check rejected such a name outright. */
 
 /* Shape-only diagnostics: known element/namespace flags, never XML values. */
 DWORD WINAPI FivInspectNativeRequestShape(const BYTE *xml,DWORD bytes) {
@@ -358,6 +350,7 @@ __declspec(dllexport) CODE HRESULT WINAPI FivTranslateNativeRequestEx(
     IXmlReader *reader = NULL;
     const WCHAR *name, *ns, *value;
     WCHAR username[255], password[129];
+    WCHAR canonicalLogin[FIV_LOGIN_CANONICAL_CAPACITY];
     WCHAR *token = NULL, *purposeW = NULL;
     char *tokenUtf8 = NULL, *purposesUtf8 = NULL;
     DWORD field = 0, fieldDepth = 0;
@@ -387,6 +380,7 @@ __declspec(dllexport) CODE HRESULT WINAPI FivTranslateNativeRequestEx(
     DWORD j;
     SecureZeroMemory(username, sizeof(username));
     SecureZeroMemory(password, sizeof(password));
+    SecureZeroMemory(canonicalLogin, sizeof(canonicalLogin));
     SecureZeroMemory(purposeLens, sizeof(purposeLens));
     if (written) *written = 0;
     if (kind) *kind = 0;
@@ -576,23 +570,31 @@ __declspec(dllexport) CODE HRESULT WINAPI FivTranslateNativeRequestEx(
          * relay a session token or system value as the username on relogin
          * (notably after restart); sending that to the server produces
          * invalid_credentials and forces verification. Fail closed instead. */
-        if (valid_firefive_login(username)) {
-            /* Real login from the user: remember it for later relogins. */
-            remember_firefive_login(username);
-        } else {
-            /* Windows relayed gibberish (session token/SID) as the username.
-             * Recover the remembered FireFive email and use it instead of
-             * failing, so relogin does not produce an error/verification. */
-            WCHAR recovered[256];
-            if (recall_firefive_login(recovered, 256) && valid_firefive_login(recovered)) {
-                DWORD i; for (i = 0; i < 255 && recovered[i]; ++i) username[i] = recovered[i];
-                username[i] = 0;
+        if (!fivCanonicalLogin(username, canonicalLogin)) {
+            /* Gibberish relogin username: recall the real FireFive email.
+             * Windows may relay a session token/system value instead of the
+             * owned account name on relogin; sending it produces
+             * invalid_credentials. Fail closed if nothing valid can be used. */
+            WCHAR recalled[FIV_LOGIN_CANONICAL_CAPACITY];
+            /* ETW 0x8a: shape (flags + length only) of the username Windows relayed. */
+            FivTraceLoginShape(fivLoginShape(username));
+            /* Prefer the connected account of the impersonated caller (right
+             * user on multi-user PCs); fall back to the installer-recorded
+             * FireFiveEmail. Either way it must pass fivCanonicalLogin. */
+            BOOL recovered = FALSE;
+            if (FivReadConnectedCallerAccount(recalled, FIV_LOGIN_CANONICAL_CAPACITY) &&
+                fivCanonicalLogin(recalled, canonicalLogin)) recovered = TRUE;
+            else if (read_msacc_email(recalled, FIV_LOGIN_CANONICAL_CAPACITY) &&
+                fivCanonicalLogin(recalled, canonicalLogin)) recovered = TRUE;
+            if (recovered) {
+                /* recovered from caller account or FireFiveEmail */
             } else {
-                hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA); goto done;
+                hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+                goto done;
             }
         }
         outKind = 1;
-        hr = FivSerializeCredentials(username, password, request_id, json, capacity, written);
+        hr = FivSerializeCredentials(canonicalLogin, password, request_id, json, capacity, written);
     } else if (keyTokenSeen) {
         DWORD used = 0, converted;
         if (sawIgnored) goto done; /* key requests remain strictly shaped */
@@ -642,6 +644,7 @@ done:
     if (stream) IStream_Release(stream);
     SecureZeroMemory(username, sizeof(username));
     SecureZeroMemory(password, sizeof(password));
+    SecureZeroMemory(canonicalLogin, sizeof(canonicalLogin));
     if (token) { SecureZeroMemory(token, (FIV_TOKEN_WCHAR_MAX + 1) * sizeof(WCHAR)); HeapFree(GetProcessHeap(), 0, token); }
     if (tokenUtf8) { SecureZeroMemory(tokenUtf8, FIV_TOKEN_WCHAR_MAX + 1); HeapFree(GetProcessHeap(), 0, tokenUtf8); }
     if (purposeW) { SecureZeroMemory(purposeW, (DWORD)FIV_KEY_LIMIT * (FIV_PURPOSE_WCHAR_MAX + 1) * sizeof(WCHAR)); HeapFree(GetProcessHeap(), 0, purposeW); }
