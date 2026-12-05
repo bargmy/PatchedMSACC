@@ -194,7 +194,7 @@ for label,previous in [('previous_patched32_sha','a82e36f3462c8e23e3d219e5121647
 cc='i686-w64-mingw32-clang';windres='i686-w64-mingw32-windres'
 run([windres,'-I',str(RESOURCES),'-i','installer.rc','-o','installer-res.o','-O','coff'],'Payload resource compilation')
 flags=['-I',str(SRC),'-I',str(output_dir),'-Os','-std=c11','-Wall','-Wextra','-Werror','-Wno-misleading-indentation','-fno-stack-protector','-fno-builtin']
-libs=['-lkernel32','-luser32','-lgdi32','-ladvapi32','-lbcrypt','-lshell32','-lole32','-lxmllite','-luuid','-lnetapi32','-lwtsapi32','-luserenv']
+libs=['-lkernel32','-luser32','-lgdi32','-ladvapi32','-lbcrypt','-lcrypt32','-lshell32','-lole32','-lxmllite','-luuid','-lnetapi32','-lwtsapi32','-luserenv','-lmsvcrt']
 output=output_dir/'MSACCReviver_0.4.1_EXPERIEMENTAL_WIN81.exe'
 run([cc,*flags,'-nostdlib',str(SRC/'installer.c'),'installer-res.o','-Wl,--entry,_MSAccEntry@0','-Wl,--subsystem,windows:6.1','-o',str(output),*libs,subprocess.check_output([cc,'--print-libgcc-file-name'],text=True).strip()],'Combined x86/x64 installer build')
 tests_stdout=None
