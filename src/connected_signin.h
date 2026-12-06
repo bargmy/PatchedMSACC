@@ -217,6 +217,9 @@ static DWORD run_connected_signin(const InteractiveAccount *interactive){
     signin_stage=L"account update";
     if(WaitForSingleObject(child.hProcess,INFINITE)!=WAIT_OBJECT_0||!GetExitCodeProcess(child.hProcess,&signin_error))goto done;
     result=signin_result(signin_error);
+    /* The account that just signed in is the one the adapter must recall after
+     * a restart; with several accounts on the PC it cannot be inferred later. */
+    if(result==SIGNIN_UPDATED)remember_account(account);
 done:
     if(result==SIGNIN_FAILED&&!signin_error)signin_error=GetLastError()?GetLastError():ERROR_GEN_FAILURE;
     if(connect_pending){

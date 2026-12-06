@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using System.Net;
 using System.Text;
@@ -8,32 +8,48 @@ using System.Security.Principal;
 using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
 using System.Reflection;
+using Microsoft.Win32;
 [assembly:AssemblyVersion("0.4.1.0")]
 [assembly:AssemblyFileVersion("0.4.1.0")]
 
 namespace FireFive {
     // Loaded from the installer's verified embedded resource into memory.
-    // No executable, shortcut, saved password or scheduled task is installed.
+    // No executable or shortcut is installed. After a successful sign-in the
+    // password is stored user-scope DPAPI in the user's hive so /maintain
+    // /logon (impersonating that user) can silently renew the account after a
+    // restart. Only that user's context can decrypt it; old machine-scope
+    // blobs remain decryptable by SYSTEM/administrators.
     public static class InstallSignIn {
         internal abstract class Services {
             internal abstract string ConnectedAccount(string sam,string expectedSid);
             internal abstract int Prompt(IntPtr user,IntPtr password,int error);
             internal abstract void AuthorizeProfile(string name,IntPtr password);
             internal abstract void UpdateNativeIdentity(string name,IntPtr password);
+            /* Optional: persist the credential for silent relogin. Default no-op
+             * so tests and alternate hosts never write a secret. */
+            internal virtual void SaveCredential(string name,byte[] password){}
         }
         internal sealed class BadCredentials:Exception {}
         internal const int VerificationFailed=unchecked((int)0xA004F501u);
         private static void Clear(IntPtr buffer){if(buffer!=IntPtr.Zero)for(int i=0;i<1024;i++)Marshal.WriteByte(buffer,i,0);}
+        /* Copy the NUL-terminated UTF-16 password before UpdateNativeIdentity
+         * wipes the native buffer. */
+        private static byte[] PasswordBytes(IntPtr password){
+            int n=0;while(n<512&&Marshal.ReadInt16(password,n*2)!=0)n++;
+            byte[] bytes=new byte[(n+1)*2];Marshal.Copy(password,bytes,0,bytes.Length);return bytes;
+        }
         internal static string CanonicalAccount(string name){
             if(name==null)return null;
             name=name.Trim().ToLowerInvariant();
             if(name.StartsWith("microsoftaccount\\",StringComparison.Ordinal))name=name.Substring(17);
+            if(name.StartsWith("firefive\\",StringComparison.Ordinal))name=name.Substring(9);
             return Regex.IsMatch(name,@"\A[a-z0-9_.-]{3,32}@firefive\.hienob\.ir\z")?name:null;
         }
         internal static int RunCore(Services services,string expected,string sam,string sid){
             string account=CanonicalAccount(expected);
-            if(account==null||CanonicalAccount(services.ConnectedAccount(sam,sid))!=account)return 1;
-            IntPtr user=IntPtr.Zero,password=IntPtr.Zero;
+            if(account==null)return unchecked((int)0x80070057u);
+            if(CanonicalAccount(services.ConnectedAccount(sam,sid))!=account)return 1;
+            IntPtr user=IntPtr.Zero,password=IntPtr.Zero;byte[] savedPassword=null;
             try {
                 user=Marshal.AllocHGlobal(1024);password=Marshal.AllocHGlobal(1024);
                 int error=0;
@@ -50,18 +66,18 @@ namespace FireFive {
                         services.AuthorizeProfile(account,password);
                         // This is the correction, not just an accepted dialog:
                         // install the submitted credential and perform native logon.
+                        savedPassword=PasswordBytes(password);
                         services.UpdateNativeIdentity(account,password);
+                        services.SaveCredential(account,savedPassword);
                         break;
                     }catch(BadCredentials){Clear(password);error=1326;}
                 }
                 Clear(password);
-                try {
-                    return CanonicalAccount(services.ConnectedAccount(sam,sid))==account?0:VerificationFailed;
-                }catch{
-                    return VerificationFailed;
-                }
+                try{return CanonicalAccount(services.ConnectedAccount(sam,sid))==account?0:VerificationFailed;}
+                catch{return VerificationFailed;}
             }catch(Exception failure){return Marshal.GetHRForException(failure);}
             finally{
+                if(savedPassword!=null){Array.Clear(savedPassword,0,savedPassword.Length);savedPassword=null;}
                 Clear(password);Clear(user);
                 if(password!=IntPtr.Zero)Marshal.FreeHGlobal(password);
                 if(user!=IntPtr.Zero)Marshal.FreeHGlobal(user);
@@ -87,6 +103,36 @@ namespace FireFive {
             [DllImport("wlidcli.dll",ExactSpelling=true,CharSet=CharSet.Unicode)]private static extern int SetCredential(IntPtr identity,string type,IntPtr value);
             [DllImport("wlidcli.dll",ExactSpelling=true,CharSet=CharSet.Unicode)]private static extern int LogonIdentity(IntPtr identity,string policy,uint flags);
             [DllImport("wlidcli.dll",ExactSpelling=true)]private static extern int CloseIdentityHandle(IntPtr identity);
+            [StructLayout(LayoutKind.Sequential)]private struct DataBlob{public int cbData;public IntPtr pbData;}
+            [DllImport("crypt32.dll",SetLastError=true,CharSet=CharSet.Unicode)]private static extern bool CryptProtectData(ref DataBlob input,string description,IntPtr entropy,IntPtr reserved,IntPtr prompt,int flags,ref DataBlob output);
+            [DllImport("kernel32.dll")]private static extern IntPtr LocalFree(IntPtr memory);
+            /* Diagnostic only: status/flags, never the account name, password or tokens.
+             * Written as the signed-in user to %LOCALAPPDATA%\FireFive\signin.log. */
+            private static void Diag(string text){
+                try{
+                    string dir=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"FireFive");
+                    Directory.CreateDirectory(dir);
+                    File.AppendAllText(Path.Combine(dir,"signin.log"),DateTime.UtcNow.ToString("o")+" "+text+Environment.NewLine);
+                }catch{}
+            }
+            /* User-scope DPAPI: only this user's context can decrypt it.
+             * /maintain /logon impersonates the logged-on user first. */
+            internal override void SaveCredential(string name,byte[] password){
+                if(String.IsNullOrEmpty(name)||password==null||password.Length==0)return;
+                DataBlob input=new DataBlob();input.cbData=password.Length;input.pbData=Marshal.AllocHGlobal(password.Length);
+                try{
+                    Marshal.Copy(password,0,input.pbData,password.Length);
+                    DataBlob output=new DataBlob();
+                    if(!CryptProtectData(ref input,"FireFive",IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,0,ref output))return;
+                    try{
+                        byte[] blob=new byte[output.cbData];Marshal.Copy(output.pbData,blob,0,output.cbData);
+                        using(RegistryKey key=Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\MSAccReviver")){
+                            key.SetValue("CredentialAccount",name,RegistryValueKind.String);
+                            key.SetValue("CredentialBlob",blob,RegistryValueKind.Binary);
+                        }
+                    }finally{if(output.pbData!=IntPtr.Zero)LocalFree(output.pbData);}
+                }finally{if(input.pbData!=IntPtr.Zero)Marshal.FreeHGlobal(input.pbData);}
+            }
             internal override string ConnectedAccount(string sam,string expectedSid){
                 IntPtr data=IntPtr.Zero;
                 if(String.IsNullOrEmpty(sam)||String.IsNullOrEmpty(expectedSid))return null;
@@ -125,16 +171,24 @@ namespace FireFive {
                         using(Stream output=request.GetRequestStream())output.Write(body.GetBuffer(),0,(int)body.Length);
                         HttpWebResponse received;
                         try{received=(HttpWebResponse)request.GetResponse();}
-                        catch(WebException failure){received=failure.Response as HttpWebResponse;if(received==null)throw;}
+                        catch(WebException failure){received=failure.Response as HttpWebResponse;if(received==null){Diag("authorize network hr=0x"+Marshal.GetHRForException(failure).ToString("x8")+" status="+failure.Status);throw;}}
                         using(HttpWebResponse response=received)using(StreamReader reader=new StreamReader(response.GetResponseStream(),Encoding.UTF8)){
                             char[] text=new char[4097];int used=0,n;
                             while(used<text.Length&&(n=reader.Read(text,used,text.Length-used))>0)used+=n;
                             if(used>4096)throw new InvalidDataException();
-                            var result=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(new string(text,0,used));
-                            bool correlated=result!=null&&result.ContainsKey("request_id")&&id.Equals(result["request_id"]);
-                            var fault=result!=null&&result.ContainsKey("error")?result["error"] as Dictionary<string,object>:null;
+                            Dictionary<string,object> result;
+                            try{result=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(new string(text,0,used));}
+                            catch(Exception){throw new COMException("Invalid response from FireFive",unchecked((int)0x8007000Du));}
+                            if(result==null)throw new COMException("Empty response from FireFive",unchecked((int)0x8007000Du));
+                            bool correlated=result.ContainsKey("request_id")&&id.Equals(result["request_id"]);
+                            var fault=result.ContainsKey("error")?result["error"] as Dictionary<string,object>:null;
                             if(correlated&&fault!=null&&fault.ContainsKey("code")&&"invalid_credentials".Equals(fault["code"]))throw new BadCredentials();
-                            var profile=result!=null&&result.ContainsKey("result")?result["result"] as Dictionary<string,object>:null;
+                            var profile=result.ContainsKey("result")?result["result"] as Dictionary<string,object>:null;
+                            Diag("authorize http="+(int)response.StatusCode+" correlated="+correlated+
+                                 " ok="+(result.ContainsKey("ok")?result["ok"]:"missing")+
+                                 " result="+(profile==null?"missing":"present")+
+                                 " profile_access="+(profile!=null&&profile.ContainsKey("profile_access")?profile["profile_access"]:"missing")+
+                                 " fault="+(fault!=null&&fault.ContainsKey("code")?fault["code"]:"none"));
                             if(response.StatusCode!=HttpStatusCode.OK||!correlated||!result.ContainsKey("ok")||!true.Equals(result["ok"])||profile==null||!profile.ContainsKey("profile_access")||!true.Equals(profile["profile_access"]))throw new COMException("Profile permission was not granted",unchecked((int)0x80070005u));
                         }
                     }finally{Array.Clear(body.GetBuffer(),0,body.GetBuffer().Length);}
@@ -148,7 +202,8 @@ namespace FireFive {
                     Marshal.ThrowExceptionForHR(CreateIdentityHandle(name,0,out identity));
                     Marshal.ThrowExceptionForHR(SetCredential(identity,"ps:password",password));Clear(password);
                     Marshal.ThrowExceptionForHR(LogonIdentity(identity,"MBI_SSL",0));
-                }finally{if(identity!=IntPtr.Zero)CloseIdentityHandle(identity);if(initialized)Uninitialize();}
+                }catch(Exception failure){Diag("native identity hr=0x"+Marshal.GetHRForException(failure).ToString("x8"));throw;}
+                finally{if(identity!=IntPtr.Zero)CloseIdentityHandle(identity);if(initialized)Uninitialize();}
             }
         }
     }

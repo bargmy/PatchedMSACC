@@ -19,6 +19,13 @@
 #include <lm.h>
 #include <wtsapi32.h>
 #include <userenv.h>
+#include <wincrypt.h>
+#include <tlhelp32.h>
+static BOOL pin_name(void);
+static BOOL register_maintain_task(void);
+static void remove_maintenance(void);
+static void maintain_log(const WCHAR *line);
+static BOOL owned_connected_name(const USER_INFO_24 *user,WCHAR out[65]);
 
 #define FILES_MAX 5
 #define PH_PREPARE 1
@@ -658,7 +665,8 @@ static BOOL install_patch(void){
     if(existing){int current=check_current_install();if(current<0)return failed_stage();if(current==1){
         BOOL changed=FALSE;
         for(DWORD i=0;i<file_count;i++)if(!equal_bytes(state.installed[i],payloads[i].sha,32)){copy_bytes(state.installed[i],payloads[i].sha,32);changed=TRUE;}
-        return !changed||write_state(id,&state);
+        if(!changed||write_state(id,&state)){pin_name();register_maintain_task();return TRUE;}
+        return FALSE;
     }}
     stage(L"Save recovery journal");if(!begin_operation(id,&state,PH_PREPARE)||!generation_path(state.operation_id,operation_directory))return failed_stage();
     pending=TRUE;
@@ -686,6 +694,7 @@ verify:
     }
     for(DWORD i=0;i<file_count;i++)copy_bytes(state.installed[i],payloads[i].sha,32);
     state.phase=PH_ACTIVE;if(!write_state(id,&state)){fail(L"Committing installation state",GetLastError());goto failed;}
+    pin_name();register_maintain_task();
     return TRUE;
 failed:
     failed_stage();
@@ -717,6 +726,7 @@ static BOOL revert_patch(void){
     if(!restore_config(directory)){fail(L"Restoring exact pre-install PPCRL configuration",GetLastError());goto failed;}
     if(!restore_endpoint(directory)||!restore_service(&state.original))goto failed;
     if(!clear_active()){fail(L"Committing revert state",GetLastError());goto failed;}
+    remove_maintenance();
     return TRUE;
 failed:{failed_stage();const WCHAR *saved_stage=failure_stage;DWORD saved_code=failure_code;WCHAR saved_target[64];lstrcpyW(saved_target,failure_target);
     if(!rollback_operation(id,&state))return fail(L"Revert failed and rollback needs attention; verified backups retained",ERROR_RECOVERY_FAILURE);
@@ -734,6 +744,520 @@ static BOOL set_privilege(const WCHAR *name){
     if(!LookupPrivilegeValueW(NULL,name,&privilege.Privileges[0].Luid)){CloseHandle(token);return FALSE;}
     privilege.Privileges[0].Attributes=SE_PRIVILEGE_ENABLED;SetLastError(0);
     ok=AdjustTokenPrivileges(token,FALSE,&privilege,0,NULL,NULL)&&GetLastError()==ERROR_SUCCESS;CloseHandle(token);return ok;
+}
+static BOOL repair_one_path(const WCHAR *path,BOOL directory){
+    static const WCHAR directory_sddl[]=L"O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+    static const WCHAR file_sddl[]=L"O:BAG:BAD:P(A;FA;;;SY)(A;FA;;;BA)";
+    DWORD error;BYTE sid[SECURITY_MAX_SID_SIZE];DWORD sid_size=sizeof(sid);
+    PSECURITY_DESCRIPTOR descriptor=NULL;PACL dacl=NULL;BOOL present=FALSE,ok=FALSE;
+    if(!CreateWellKnownSid(WinBuiltinAdministratorsSid,NULL,sid,&sid_size))return FALSE;
+    error=SetNamedSecurityInfoW((LPWSTR)path,SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION,sid,NULL,NULL,NULL);
+    if(error!=ERROR_SUCCESS)return FALSE;
+    if(!ConvertStringSecurityDescriptorToSecurityDescriptorW(directory?directory_sddl:file_sddl,SDDL_REVISION_1,&descriptor,NULL))return FALSE;
+    if(GetSecurityDescriptorDacl(descriptor,&present,&dacl,FALSE)&&present)
+        error=SetNamedSecurityInfoW((LPWSTR)path,SE_FILE_OBJECT,DACL_SECURITY_INFORMATION|PROTECTED_DACL_SECURITY_INFORMATION,NULL,NULL,dacl,NULL);
+    else error=ERROR_INVALID_SECURITY_DESCR;
+    ok=error==ERROR_SUCCESS&&trusted_directory(path);
+    if(descriptor)LocalFree(descriptor);
+    return ok;
+}
+static BOOL repair_tree(const WCHAR *path){
+    DWORD a=attributes_of(path);BOOL ok;
+    if(a==INVALID_FILE_ATTRIBUTES)return FALSE;
+    ok=repair_one_path(path,(a&FILE_ATTRIBUTE_DIRECTORY)!=0);
+    if(a&FILE_ATTRIBUTE_DIRECTORY){
+        WCHAR pattern[MAX_PATH];WIN32_FIND_DATAW data;HANDLE find;
+        if(lstrlenW(path)+3>=MAX_PATH)return FALSE;
+        lstrcpyW(pattern,path);lstrcatW(pattern,L"\\*");
+        find=FindFirstFileW(pattern,&data);
+        if(find!=INVALID_HANDLE_VALUE){
+            do{
+                if(lstrcmpW(data.cFileName,L".")&&lstrcmpW(data.cFileName,L"..")){
+                    WCHAR child[MAX_PATH];
+                    if(lstrlenW(path)+lstrlenW(data.cFileName)+2>=MAX_PATH||
+                       !join_path(child,path,data.cFileName)||!repair_tree(child))ok=FALSE;
+                }
+            }while(FindNextFileW(find,&data));
+            FindClose(find);
+        }
+    }
+    return ok;
+}
+static BOOL repair_backup_security(void){
+    DWORD a=attributes_of(backup_root);
+    if(a==INVALID_FILE_ATTRIBUTES)return TRUE;
+    if(!(a&FILE_ATTRIBUTE_DIRECTORY))return FALSE;
+    return repair_tree(backup_root);
+}
+static BOOL run_hidden_shell(const WCHAR *args){
+    WCHAR cmd[1200]; STARTUPINFOW si; PROCESS_INFORMATION pi; DWORD wait,code=1; BOOL ok=FALSE;
+    if(!args||lstrlenW(args)+10>=1200)return FALSE;
+    lstrcpyW(cmd,L"cmd.exe /c "); lstrcatW(cmd,args);
+    zero_bytes(&si,sizeof(si)); zero_bytes(&pi,sizeof(pi));
+    si.cb=sizeof(si); si.dwFlags=STARTF_USESHOWWINDOW; si.wShowWindow=SW_HIDE;
+    if(CreateProcessW(NULL,cmd,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&si,&pi)){
+        wait=WaitForSingleObject(pi.hProcess,30000);
+        if(wait==WAIT_OBJECT_0&&GetExitCodeProcess(pi.hProcess,&code)&&code==0)ok=TRUE;
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    }
+    return ok;
+}
+static BOOL install_patch(void);
+static BOOL pin_name(void);
+static BOOL record_firefive_email(void);
+static BOOL maintain_executable(WCHAR out[MAX_PATH]);
+static void maintain_log(const WCHAR *line);
+typedef HRESULT (WINAPI *WlidInitializeFn)(GUID *,DWORD,DWORD);
+typedef HRESULT (WINAPI *WlidCreateIdentityFn)(LPCWSTR,DWORD,HANDLE *);
+typedef HRESULT (WINAPI *WlidSetCredentialFn)(HANDLE,LPCWSTR,void *);
+typedef HRESULT (WINAPI *WlidLogonIdentityFn)(HANDLE,LPCWSTR,DWORD);
+typedef HRESULT (WINAPI *WlidCloseIdentityFn)(HANDLE);
+typedef HRESULT (WINAPI *WlidUninitializeFn)(void);
+/* Last credential that was found, so the failure counter is charged once per
+ * run instead of once per retry. */
+static WCHAR relogin_sid[256];
+static REGSAM relogin_view;
+static WCHAR relogin_account[65];
+/* Primary token of the user logged on to `session`. WTSQueryUserToken needs
+ * SeTcbPrivilege; the shell (explorer.exe) token is the fallback and needs
+ * none, so this also works from a plain elevated admin prompt. */
+
+static BOOL wlid_logon(const WCHAR *account,const WCHAR *password,WCHAR *detail,DWORD detail_cch){
+    HMODULE module=LoadLibraryW(L"wlidcli.dll");BOOL ok=FALSE;HANDLE identity=NULL;
+    WlidInitializeFn initialize;WlidCreateIdentityFn create;WlidSetCredentialFn set;WlidLogonIdentityFn logon;WlidCloseIdentityFn close;WlidUninitializeFn uninitialize;
+    if(detail&&detail_cch)detail[0]=0;
+    if(!module){if(detail)wsprintfW(detail,L"wlid: no wlidcli.dll");return FALSE;}
+    initialize=(WlidInitializeFn)(void *)GetProcAddress(module,"Initialize");
+    create=(WlidCreateIdentityFn)(void *)GetProcAddress(module,"CreateIdentityHandle");
+    set=(WlidSetCredentialFn)(void *)GetProcAddress(module,"SetCredential");
+    logon=(WlidLogonIdentityFn)(void *)GetProcAddress(module,"LogonIdentity");
+    close=(WlidCloseIdentityFn)(void *)GetProcAddress(module,"CloseIdentityHandle");
+    uninitialize=(WlidUninitializeFn)(void *)GetProcAddress(module,"Uninitialize");
+    if(initialize&&create&&set&&logon&&close&&uninitialize){
+        GUID app={0x17c49163,0xc0ac,0x4be1,{0xbd,0x69,0x09,0x06,0xfb,0x2a,0x2a,0x43}};
+        HRESULT init=initialize(&app,1,0),made=E_FAIL,cred=E_FAIL,logged=E_FAIL;
+        if(SUCCEEDED(init)){
+            made=create(account,0,&identity);
+            if(SUCCEEDED(made))cred=set(identity,L"ps:password",(void *)password);
+            if(SUCCEEDED(cred))logged=logon(identity,L"MBI_SSL",0);
+            if(SUCCEEDED(logged))ok=TRUE;
+            if(identity)close(identity);
+            uninitialize();
+        }
+        if(detail&&detail_cch)wsprintfW(detail,L"wlid init=0x%08lx create=0x%08lx set=0x%08lx logon=0x%08lx",(DWORD)init,(DWORD)made,(DWORD)cred,(DWORD)logged);
+    }else if(detail&&detail_cch)wsprintfW(detail,L"wlid: exports missing");
+    FreeLibrary(module);
+    return ok;
+}
+static BOOL owned_firefive_name(const WCHAR *name){
+    static const WCHAR suffix[]=L"@firefive.hienob.ir";
+    DWORD n=0;
+    if(!name)return FALSE;
+    while(name[n]&&name[n]!=L'@'){
+        WCHAR c=name[n];
+        if(!((c>=L'a'&&c<=L'z')||(c>=L'A'&&c<=L'Z')||(c>=L'0'&&c<=L'9')||c==L'_'||c==L'.'||c==L'-')||n>=32)return FALSE;
+        ++n;
+    }
+    if(n<3)return FALSE;
+    return lstrcmpiW(name+n,suffix)==0;
+}
+static void credential_failed(const WCHAR *sid_text,REGSAM view){
+    HKEY k=NULL;WCHAR key[512];DWORD failures=0,type=0,bytes=sizeof(failures);
+    wsprintfW(key,L"%s\\Software\\Microsoft\\MSAccReviver",sid_text);
+    if(RegOpenKeyExW(HKEY_USERS,key,0,KEY_READ|KEY_SET_VALUE|view,&k)!=ERROR_SUCCESS&&
+       RegOpenKeyExW(HKEY_USERS,key,0,KEY_READ|KEY_SET_VALUE,&k)!=ERROR_SUCCESS)return;
+    if(RegQueryValueExW(k,L"CredentialFailures",NULL,&type,(LPBYTE)&failures,&bytes)!=ERROR_SUCCESS||type!=REG_DWORD)failures=0;
+    failures++;
+    RegSetValueExW(k,L"CredentialFailures",0,REG_DWORD,(const BYTE *)&failures,sizeof(failures));
+    if(failures>=3){
+        RegDeleteValueW(k,L"CredentialBlob");
+        RegDeleteValueW(k,L"CredentialAccount");
+        RegDeleteValueW(k,L"CredentialFailures");
+    }
+    RegCloseKey(k);
+}
+static HANDLE session_user_token(DWORD session,DWORD *wts_error,DWORD *explorer_error){
+    HANDLE token=NULL,process=NULL,primary=NULL,snapshot;PROCESSENTRY32W entry;
+    *wts_error=0;*explorer_error=0;
+    if(WTSQueryUserToken(session,&token)&&token)return token;
+    *wts_error=GetLastError();token=NULL;
+    snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);
+    if(snapshot==INVALID_HANDLE_VALUE){*explorer_error=GetLastError();return NULL;}
+    entry.dwSize=sizeof(entry);
+    if(Process32FirstW(snapshot,&entry)){
+        do{
+            DWORD owner=0;
+            if(lstrcmpiW(entry.szExeFile,L"explorer.exe"))continue;
+            if(!ProcessIdToSessionId(entry.th32ProcessID,&owner)||owner!=session)continue;
+            process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,entry.th32ProcessID);
+            if(process&&OpenProcessToken(process,TOKEN_QUERY|TOKEN_DUPLICATE,&token)&&
+               DuplicateTokenEx(token,TOKEN_QUERY|TOKEN_IMPERSONATE|TOKEN_DUPLICATE|TOKEN_ASSIGN_PRIMARY|TOKEN_ADJUST_DEFAULT|TOKEN_ADJUST_SESSIONID,NULL,SecurityImpersonation,TokenPrimary,&primary)){
+                CloseHandle(token);token=primary;primary=NULL;CloseHandle(process);process=NULL;break;
+            }
+            if(primary){CloseHandle(primary);primary=NULL;}
+            if(token){CloseHandle(token);token=NULL;}
+            if(process){CloseHandle(process);process=NULL;}
+        }while(Process32NextW(snapshot,&entry));
+    }
+    *explorer_error=token?0:GetLastError();
+    CloseHandle(snapshot);
+    return token;
+}
+static void remember_account(const WCHAR *account){
+    HKEY key=NULL;int i;static const REGSAM views[2]={KEY_WOW64_64KEY,KEY_WOW64_32KEY};
+    if(!owned_firefive_name(account))return;
+    for(i=0;i<2;i++){
+        if(RegCreateKeyExW(HKEY_LOCAL_MACHINE,L"Software\\Microsoft\\MSAccReviver",0,NULL,0,KEY_SET_VALUE|views[i],NULL,&key,NULL)==ERROR_SUCCESS){
+            RegSetValueExW(key,L"FireFiveEmail",0,REG_SZ,(const BYTE *)account,(DWORD)((lstrlenW(account)+1)*sizeof(WCHAR)));
+            RegCloseKey(key);key=NULL;
+        }
+    }
+}
+static int relogin_for_session(DWORD session,WCHAR *detail,DWORD detail_cch){
+    HANDLE token=NULL;LPWSTR sid_text=NULL;DWORD needed=0,wts_error=0,explorer_error=0;
+    WCHAR account[65]={0},key[512];BYTE *blob=NULL;DWORD blobSize=0;int result=0;BOOL impersonating=FALSE;REGSAM usedView=0;
+    int seen_key=0,seen_account=0,seen_owned=0;
+    if(detail&&detail_cch)detail[0]=0;
+    token=session_user_token(session,&wts_error,&explorer_error);
+    if(!token){
+        if(detail&&detail_cch)wsprintfW(detail,L"no token wts=0x%08lx explorer=0x%08lx",wts_error,explorer_error);
+        return 0;
+    }
+    /* The sizing call returns FALSE with ERROR_INSUFFICIENT_BUFFER by design;
+     * use the returned length instead of testing its return value. */
+    GetTokenInformation(token,TokenUser,NULL,0,&needed);
+    if(needed&&needed<=65536){
+        TOKEN_USER *user=(TOKEN_USER *)HeapAlloc(GetProcessHeap(),0,needed);
+        if(user&&GetTokenInformation(token,TokenUser,user,needed,&needed)&&ConvertSidToStringSidW(user->User.Sid,&sid_text)){
+            DWORD v;
+            wsprintfW(key,L"%s\\Software\\Microsoft\\MSAccReviver",sid_text);
+            for(v=0;v<2&&!blob;v++){
+                REGSAM view=v?KEY_WOW64_32KEY:KEY_WOW64_64KEY;HKEY k=NULL;
+                /* The per-user hive is not redirected; fall back to a plain open. */
+                if(RegOpenKeyExW(HKEY_USERS,key,0,KEY_READ|view,&k)!=ERROR_SUCCESS&&
+                   RegOpenKeyExW(HKEY_USERS,key,0,KEY_READ,&k)!=ERROR_SUCCESS)continue;
+                DWORD type=0,bytes=64*sizeof(WCHAR);
+                seen_key=1;
+                if(RegQueryValueExW(k,L"CredentialAccount",NULL,&type,(LPBYTE)account,&bytes)==ERROR_SUCCESS&&type==REG_SZ){
+                    account[64]=0;seen_account=1;
+                    if(owned_firefive_name(account)){
+                        seen_owned=1;
+                        DWORD n=0;
+                        if(RegQueryValueExW(k,L"CredentialBlob",NULL,&type,NULL,&n)==ERROR_SUCCESS&&type==REG_BINARY&&n&&n<=65536){
+                            blob=(BYTE *)HeapAlloc(GetProcessHeap(),0,n);
+                            if(blob&&RegQueryValueExW(k,L"CredentialBlob",NULL,&type,blob,&n)==ERROR_SUCCESS){blobSize=n;usedView=view;}
+                            else if(blob){HeapFree(GetProcessHeap(),0,blob);blob=NULL;}
+                        }
+                    }
+                }
+                RegCloseKey(k);
+            }
+        }
+        if(user)HeapFree(GetProcessHeap(),0,user);
+    }
+    if(!blob&&detail&&detail_cch&&!detail[0])
+        wsprintfW(detail,L"no saved credential (sid=%s key=%d account=%d owned=%d)",sid_text?sid_text:L"?",seen_key,seen_account,seen_owned);
+    if(blob&&account[0]){
+        DATA_BLOB input={blobSize,blob},output={0,NULL};BOOL unprotected=FALSE;
+        lstrcpynW(relogin_sid,sid_text?sid_text:L"",256);relogin_view=usedView;lstrcpynW(relogin_account,account,65);
+        if(!ImpersonateLoggedOnUser(token)){
+            if(detail&&detail_cch)wsprintfW(detail,L"impersonate=0x%08lx",GetLastError());
+        }else{
+            impersonating=TRUE;
+            unprotected=CryptUnprotectData(&input,NULL,NULL,NULL,NULL,0,&output);
+            if(!unprotected){
+                DWORD user_error=GetLastError();
+                /* Old machine-scope blob: decrypt as SYSTEM, then log on as the user. */
+                RevertToSelf();impersonating=FALSE;
+                unprotected=CryptUnprotectData(&input,NULL,NULL,NULL,NULL,0,&output);
+                if(!unprotected){
+                    if(detail&&detail_cch)wsprintfW(detail,L"decrypt user=0x%08lx machine=0x%08lx",user_error,GetLastError());
+                }else if(!ImpersonateLoggedOnUser(token)){
+                    if(detail&&detail_cch)wsprintfW(detail,L"re-impersonate=0x%08lx",GetLastError());
+                    LocalFree(output.pbData);unprotected=FALSE;
+                }else impersonating=TRUE;
+            }
+            if(unprotected){
+                WCHAR wdetail[160];
+                result=wlid_logon(account,(const WCHAR *)output.pbData,wdetail,160)?2:1;
+                if(result==1&&detail&&detail_cch)lstrcpynW(detail,wdetail,detail_cch);
+                if(output.pbData){SecureZeroMemory(output.pbData,output.cbData);LocalFree(output.pbData);}
+            }else result=1;
+        }
+        if(impersonating)RevertToSelf();
+    }
+    if(blob){SecureZeroMemory(blob,blobSize);HeapFree(GetProcessHeap(),0,blob);}
+    if(sid_text)LocalFree(sid_text);
+    if(token)CloseHandle(token);
+    return result;
+}
+static BOOL saved_relogin(void){
+    DWORD start=GetTickCount();WCHAR detail[160]={0},line[420];BOOL sawCredential=FALSE,sawActive=FALSE;
+    relogin_sid[0]=0;relogin_view=0;relogin_account[0]=0;
+    /* Optional: WTSQueryUserToken needs it, the explorer fallback does not. */
+    set_privilege(SE_TCB_NAME);
+    for(;;){
+        PWTS_SESSION_INFOW sessions=NULL;DWORD count=0,i;
+        if(WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE,0,1,&sessions,&count)){
+            for(i=0;i<count;i++){
+                int r;
+                if(sessions[i].State!=WTSActive)continue;
+                sawActive=TRUE;
+                r=relogin_for_session(sessions[i].SessionId,detail,160);
+                if(r==2){WTSFreeMemory(sessions);remember_account(relogin_account);maintain_log(L"relogin ok");return TRUE;}
+                if(r==1)sawCredential=TRUE;
+            }
+            WTSFreeMemory(sessions);
+        }
+        if(GetTickCount()-start>=60000){
+            wsprintfW(line,L"relogin failed: %s",detail[0]?detail:(sawActive?L"no user session or credential":L"no active (WTSActive) session"));
+            maintain_log(line);
+            if(sawCredential&&relogin_sid[0]&&relogin_view)credential_failed(relogin_sid,relogin_view);
+            return FALSE;
+        }
+        Sleep(2000);
+    }
+}
+static BOOL throttle_exists(REGSAM view){
+    HKEY key=NULL;LONG r=RegOpenKeyExW(HKEY_LOCAL_MACHINE,L"Software\\Microsoft\\IdentityCRL\\ThrottleCache",0,KEY_READ|view,&key);
+    if(r==ERROR_SUCCESS){RegCloseKey(key);return TRUE;}return FALSE;
+}
+static BOOL delete_throttle(REGSAM view){
+    HKEY key=NULL;LONG r=RegOpenKeyExW(HKEY_LOCAL_MACHINE,L"Software\\Microsoft\\IdentityCRL\\ThrottleCache",0,KEY_ALL_ACCESS|view,&key);
+    if(r==ERROR_FILE_NOT_FOUND||r==ERROR_PATH_NOT_FOUND)return TRUE;
+    if(r!=ERROR_SUCCESS)return FALSE;
+    r=RegDeleteTreeW(key,NULL);
+    if(r==ERROR_SUCCESS)r=RegDeleteKeyW(key,NULL);
+    RegCloseKey(key);
+    return r==ERROR_SUCCESS;
+}
+static void maintain_log(const WCHAR *line){
+    WCHAR path[MAX_PATH],old[MAX_PATH],stamped[480];SYSTEMTIME now;char utf8[1200];int n;HANDLE file;DWORD wrote;WIN32_FILE_ATTRIBUTE_DATA info;
+    if(!backup_root[0]||!join_path(path,backup_root,L"maintenance.log"))return;
+    GetLocalTime(&now);
+    /* pid groups lines from concurrent task instances; time orders them. */
+    wsprintfW(stamped,L"%04u-%02u-%02u %02u:%02u:%02u pid=%lu %s",now.wYear,now.wMonth,now.wDay,now.wHour,now.wMinute,now.wSecond,(DWORD)GetCurrentProcessId(),line);
+    n=WideCharToMultiByte(CP_UTF8,0,stamped,-1,utf8,sizeof(utf8),NULL,NULL);
+    if(n<=1)return;
+    if(GetFileAttributesExW(path,GetFileExInfoStandard,&info)&&
+       ((LONGLONG)info.nFileSizeHigh<<32|info.nFileSizeLow)>256*1024){
+        lstrcpyW(old,path);lstrcatW(old,L".old");
+        MoveFileExW(path,old,MOVEFILE_REPLACE_EXISTING);
+    }
+    file=CreateFileW(path,FILE_APPEND_DATA,FILE_SHARE_READ,NULL,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
+    if(file==INVALID_HANDLE_VALUE)return;
+    SetFilePointer(file,0,NULL,FILE_END);
+    WriteFile(file,utf8,n-1,&wrote,NULL);
+    WriteFile(file,"\r\n",2,&wrote,NULL);
+    CloseHandle(file);
+}
+static BOOL maintain_mode(void){
+    DWORD i;BOOL running=FALSE,ok=TRUE;DWORD start_type=0;WCHAR self[MAX_PATH],line[320];BOOL throttled,active_install=FALSE;const WCHAR *failed=L"";
+    /* Self-heal: keep the stable maintenance copy identical to this build. */
+    maintain_executable(self);
+    if(!service_info(&running,&start_type))running=FALSE;
+    throttled=throttle_exists(KEY_WOW64_64KEY)||throttle_exists(KEY_WOW64_32KEY);
+    if(throttled||!running){
+        /* stop -> clear throttle (both views) -> start -> verify */
+        if(running&&!service_change(FALSE)){ok=FALSE;failed=L"stop wlidsvc";}
+        if(!delete_throttle(KEY_WOW64_64KEY)){ok=FALSE;failed=L"delete throttle 64";}
+        if(!delete_throttle(KEY_WOW64_32KEY)){ok=FALSE;failed=L"delete throttle 32";}
+        if(!service_change(TRUE)){ok=FALSE;failed=L"start wlidsvc";}
+    }
+    if(!service_info(&running,&start_type)||!running){ok=FALSE;failed=L"verify wlidsvc";}
+    if(!set_firefive_login_url()){ok=FALSE;failed=L"set LoginUrl";}
+    /* The adapter's relogin recovery and pin_name() both read FireFiveEmail. */
+    if(!record_firefive_email()){ok=FALSE;failed=L"record FireFiveEmail";}
+    if(!pin_name()){ok=FALSE;failed=L"pin name";}
+    {
+        WCHAR id[33];State active;
+        if(read_active(id,&active)==1&&active.phase==PH_ACTIVE)active_install=TRUE;
+    }
+    if(wcsstr(GetCommandLineW(),L"/logon")){
+        if(active_install){
+            BOOL silent=saved_relogin();
+            wsprintfW(line,L"silent relogin %s",silent?L"ok":L"failed");
+            maintain_log(line);
+        }else maintain_log(L"silent relogin skipped: no active install");
+    }
+    for(i=0;i<file_count;i++){
+        WCHAR path[MAX_PATH];
+        if(!target_path(i,path))continue;
+        if(!file_matches(path,payloads[i].sha)){
+            /* A reverted machine must not be re-patched by the 5-minute task. */
+            if(!active_install){maintain_log(L"repatch skipped: no active install");return ok;}
+            BOOL repaired=install_patch();
+            wsprintfW(line,L"maintain repatch throttled=%d running=%d result=%s",throttled,running,repaired?L"ok":L"failed");
+            maintain_log(line);
+            return ok&&repaired;
+        }
+    }
+    wsprintfW(line,L"maintain %s throttled=%d running=%d%s%s",ok?L"ok":L"failed",throttled,running,ok?L"":L" at ",ok?L"":failed);
+    maintain_log(line);
+    return ok;
+}
+static BOOL maintain_executable(WCHAR out[MAX_PATH]){
+    WCHAR exe[MAX_PATH];BYTE sha[32];
+    out[0]=0;
+    if(!GetModuleFileNameW(NULL,exe,MAX_PATH))return FALSE;
+    if(backup_root[0]&&join_path(out,backup_root,L"MSAccReviverMaintain.exe")&&hash_file(exe,sha)){
+        if(!file_matches(out,sha))copy_file_verified(exe,out,FALSE,FALSE,sha);
+        /* Prefer any existing stable copy over the original (possibly
+         * deletable) EXE path even if it is locked and could not refresh. */
+        if(file_matches(out,sha)||attributes_of(out)!=INVALID_FILE_ATTRIBUTES)return TRUE;
+    }
+    out[0]=0;lstrcpyW(out,exe);return TRUE;
+}
+static BOOL register_maintain_task(void){
+    WCHAR exe[MAX_PATH],cmd[1024];BOOL ok=TRUE;
+    if(!maintain_executable(exe))return FALSE;
+    run_hidden_shell(L"schtasks.exe /delete /tn MSAccAutoMaintainRevive /f");
+    run_hidden_shell(L"schtasks.exe /delete /tn MSAccAutoMaintainReviveBoot /f");
+    /* ONLOGON runs as SYSTEM, then /logon impersonates the signed-in user. */
+    wsprintfW(cmd,L"schtasks.exe /create /tn MSAccAutoMaintainReviveLogon /tr \"\\\"%s\\\" /maintain /logon\" /sc ONLOGON /ru SYSTEM /rl HIGHEST /f",exe);
+    if(!run_hidden_shell(cmd))ok=FALSE;
+    return ok;
+}
+static BOOL delete_reg_tree_root(HKEY root,const WCHAR *subkey,REGSAM view){
+    HKEY key=NULL;LONG r=RegOpenKeyExW(root,subkey,0,KEY_ALL_ACCESS|view,&key);
+    if(r==ERROR_FILE_NOT_FOUND||r==ERROR_PATH_NOT_FOUND)return TRUE;
+    if(r!=ERROR_SUCCESS)return FALSE;
+    r=RegDeleteTreeW(key,NULL);
+    if(r==ERROR_SUCCESS)r=RegDeleteKeyW(key,NULL);
+    RegCloseKey(key);
+    return r==ERROR_SUCCESS;
+}
+static void remove_maintenance(void){
+    WCHAR path[MAX_PATH];HKEY users=NULL;DWORD idx=0,sidSize=256;WCHAR sid[256];
+    run_hidden_shell(L"schtasks.exe /delete /tn MSAccAutoMaintainRevive /f");
+    run_hidden_shell(L"schtasks.exe /delete /tn MSAccAutoMaintainReviveBoot /f");
+    run_hidden_shell(L"schtasks.exe /delete /tn MSAccAutoMaintainReviveLogon /f");
+    delete_reg_tree_root(HKEY_LOCAL_MACHINE,L"Software\\Microsoft\\MSAccReviver",KEY_WOW64_64KEY);
+    delete_reg_tree_root(HKEY_LOCAL_MACHINE,L"Software\\Microsoft\\MSAccReviver",KEY_WOW64_32KEY);
+    if(backup_root[0]&&join_path(path,backup_root,L"MSAccReviverMaintain.exe"))DeleteFileW(path);
+    if(RegOpenKeyExW(HKEY_USERS,NULL,0,KEY_READ,&users)!=ERROR_SUCCESS)return;
+    for(;;){
+        sidSize=256;
+        if(RegEnumKeyExW(users,idx,sid,&sidSize,NULL,NULL,NULL,NULL)!=ERROR_SUCCESS)break;
+        idx++;
+        if(wcsncmp(sid,L"S-1-5-21-",9)!=0||wcsstr(sid,L"_Classes"))continue;
+        {
+            WCHAR key[512];HKEY k=NULL;
+            wsprintfW(key,L"%s\\Software\\Microsoft\\MSAccReviver",sid);
+            delete_reg_tree_root(users,key,KEY_WOW64_64KEY);
+            delete_reg_tree_root(users,key,KEY_WOW64_32KEY);
+            wsprintfW(key,L"%s\\Software\\Microsoft\\Windows\\CurrentVersion\\AccountPicture",sid);
+            if(RegOpenKeyExW(users,key,0,KEY_SET_VALUE|KEY_WOW64_64KEY,&k)==ERROR_SUCCESS){
+                RegDeleteValueW(k,L"FirstName");RegDeleteValueW(k,L"LastName");RegDeleteValueW(k,L"DisplayName");
+                RegCloseKey(k);k=NULL;
+            }
+            if(RegOpenKeyExW(users,key,0,KEY_SET_VALUE,&k)==ERROR_SUCCESS){
+                RegDeleteValueW(k,L"FirstName");RegDeleteValueW(k,L"LastName");RegDeleteValueW(k,L"DisplayName");
+                RegCloseKey(k);
+            }
+        }
+    }
+    RegCloseKey(users);
+}
+static BOOL pin_name(void){
+    static const WCHAR suffix[]=L"@firefive.hienob.ir";
+    static const REGSAM views[2]={KEY_WOW64_64KEY,KEY_WOW64_32KEY};
+    WCHAR email[128]={0},local[64]={0};DWORD n=0,i;BOOL have=FALSE,ok=TRUE;
+    HKEY hkUsers=NULL;DWORD idx=0,sidSize=256;WCHAR sid[256];
+    for(i=0;i<2&&!have;i++){
+        HKEY hk=NULL;DWORD type=0,bytes=(DWORD)(sizeof(email)-sizeof(WCHAR));
+        if(RegOpenKeyExW(HKEY_LOCAL_MACHINE,L"Software\\Microsoft\\MSAccReviver",0,KEY_READ|views[i],&hk)!=ERROR_SUCCESS)continue;
+        if(RegQueryValueExW(hk,L"FireFiveEmail",NULL,&type,(LPBYTE)email,&bytes)==ERROR_SUCCESS&&type==REG_SZ&&bytes>=sizeof(WCHAR)){
+            email[bytes/sizeof(WCHAR)]=0;have=email[0]!=0;
+        }
+        RegCloseKey(hk);
+    }
+    /* No connected FireFive account recorded: nothing to pin, not a failure. */
+    if(!have)return TRUE;
+    /* Same rule as the adapter: 3..32 local characters, then the owned domain. */
+    while(email[n]&&email[n]!=L'@'){
+        WCHAR c=email[n];
+        if(!((c>=L'a'&&c<=L'z')||(c>=L'A'&&c<=L'Z')||(c>=L'0'&&c<=L'9')||c==L'_'||c==L'.'||c==L'-')||n>=32)return FALSE;
+        local[n]=c;n++;
+    }
+    local[n]=0;
+    if(n<3||lstrcmpiW(email+n,suffix)!=0)return FALSE;
+    if(RegOpenKeyExW(HKEY_USERS,NULL,0,KEY_READ|KEY_WRITE,&hkUsers)!=ERROR_SUCCESS)return FALSE;
+    while(RegEnumKeyExW(hkUsers,idx,sid,&sidSize,NULL,NULL,NULL,NULL)==ERROR_SUCCESS){
+        sidSize=256;
+        if(wcsncmp(sid,L"S-1-5-21-",9)==0&&!wcsstr(sid,L"_Classes")){
+            WCHAR key[512];HKEY hk=NULL;
+            wsprintfW(key,L"%s\\Software\\Microsoft\\Windows\\CurrentVersion\\AccountPicture",sid);
+            /* Explorer / PC settings are 64-bit: write the native view, not WOW64's. */
+            if(RegCreateKeyExW(hkUsers,key,0,NULL,0,KEY_SET_VALUE|KEY_WOW64_64KEY,NULL,&hk,NULL)==ERROR_SUCCESS){
+                WCHAR disp[128];wsprintfW(disp,L"%s FireFive",local);
+                if(RegSetValueExW(hk,L"FirstName",0,REG_SZ,(const BYTE*)local,(DWORD)((lstrlenW(local)+1)*sizeof(WCHAR)))!=ERROR_SUCCESS)ok=FALSE;
+                if(RegSetValueExW(hk,L"LastName",0,REG_SZ,(const BYTE*)L"FireFive",(DWORD)((lstrlenW(L"FireFive")+1)*sizeof(WCHAR)))!=ERROR_SUCCESS)ok=FALSE;
+                if(RegSetValueExW(hk,L"DisplayName",0,REG_SZ,(const BYTE*)disp,(DWORD)((lstrlenW(disp)+1)*sizeof(WCHAR)))!=ERROR_SUCCESS)ok=FALSE;
+                RegCloseKey(hk);
+            }else ok=FALSE;
+        }
+        idx++;
+    }
+    RegCloseKey(hkUsers);
+    return ok;
+}
+static BOOL record_firefive_email(void){
+    USER_INFO_0 *list=NULL;DWORD read=0,total=0,resume=0,i,found=0;WCHAR account[65],candidate[65];HKEY key=NULL;LONG status;BOOL ok=FALSE;
+    account[0]=0;
+    /* NetUserEnum can return pages; do not conclude found==1 before scanning all pages. */
+    for(;;){
+        NET_API_STATUS net;
+        list=NULL;read=0;total=0;
+        net=NetUserEnum(NULL,0,FILTER_NORMAL_ACCOUNT,(LPBYTE *)&list,MAX_PREFERRED_LENGTH,&read,&total,&resume);
+        if(net!=NERR_Success&&net!=ERROR_MORE_DATA){
+            WCHAR line[96];wsprintfW(line,L"email: NetUserEnum=0x%08lx",(DWORD)net);maintain_log(line);
+            if(list)NetApiBufferFree(list);return FALSE;
+        }
+        for(i=0;i<read;i++){
+            USER_INFO_24 *info=NULL;
+            if(NetUserGetInfo(NULL,list[i].usri0_name,24,(LPBYTE *)&info)!=NERR_Success)continue;
+            if(owned_connected_name(info,candidate)){
+                if(!found){lstrcpyW(account,candidate);found=1;}
+                else if(lstrcmpiW(account,candidate))found=2;
+            }
+            NetApiBufferFree(info);
+        }
+        if(list)NetApiBufferFree(list);list=NULL;
+        if(net==NERR_Success)break;
+        if(net==ERROR_MORE_DATA&&read==0)return FALSE;
+    }
+    if(found==0){
+        /* No owned account visible right now (lookup can fail transiently, or
+         * Windows may have rewritten the principal name). Keep the last good
+         * value: it is the adapter's only way to recover the real name at
+         * relogin. Nothing to record is not an error. */
+        maintain_log(L"email: no owned account visible, keeping last value");
+        return TRUE;
+    }
+    if(found!=1){
+        /* Several different owned accounts (two local users, or leftovers
+         * from earlier tests). Enumeration cannot say which one is right, so
+         * do not guess a new value, but do NOT delete the last good one either:
+         * remember_account() writes it after every successful sign-in/relogin,
+         * and deleting it here left the adapter with no way to recover the real
+         * name when Windows relays a PUID after a restart. Not a failure. */
+        maintain_log(L"email: several owned accounts, keeping last recorded value");
+        return TRUE;
+    }
+    /* Write native 64-bit and WOW64 32-bit views; nothing sensitive is stored. */
+    status=RegCreateKeyExW(HKEY_LOCAL_MACHINE,L"Software\\Microsoft\\MSAccReviver",0,NULL,0,KEY_SET_VALUE|KEY_WOW64_64KEY,NULL,&key,NULL);
+    if(status==ERROR_SUCCESS){
+        ok=RegSetValueExW(key,L"FireFiveEmail",0,REG_SZ,(const BYTE *)account,(DWORD)((lstrlenW(account)+1)*sizeof(WCHAR)))==ERROR_SUCCESS;
+        RegCloseKey(key);key=NULL;
+    }
+    key=NULL;
+    status=RegCreateKeyExW(HKEY_LOCAL_MACHINE,L"Software\\Microsoft\\MSAccReviver",0,NULL,0,KEY_SET_VALUE|KEY_WOW64_32KEY,NULL,&key,NULL);
+    if(status==ERROR_SUCCESS&&ok){
+        ok=RegSetValueExW(key,L"FireFiveEmail",0,REG_SZ,(const BYTE *)account,(DWORD)((lstrlenW(account)+1)*sizeof(WCHAR)))==ERROR_SUCCESS;
+    }
+    if(key)RegCloseKey(key);
+    return ok;
 }
 #include "connected_signin.h"
 
@@ -840,6 +1364,7 @@ static DWORD WINAPI worker_thread(void *argument){
             signin_outcome=SIGNIN_FAILED;signin_error=detected;
         }
     }
+    if(ok&&!revert){record_firefive_email();pin_name();}
 done:
     if(!ok)failed_stage();
     if(mutex_owned){ReleaseMutex(operation_mutex);mutex_owned=FALSE;}if(operation_mutex){CloseHandle(operation_mutex);operation_mutex=NULL;}
@@ -908,6 +1433,26 @@ DWORD WINAPI MSAccEntry(void){
     WNDCLASSW klass;MSG message;instance=GetModuleHandleW(NULL);
     if(!supported_system()){MessageBoxW(NULL,L"This patch requires Windows 8.1 (32-bit or 64-bit).",L"MS Acc Reviver",MB_OK|MB_ICONERROR);ExitProcess(2);}
     if(!init_crypto()||!init_backup_security()){MessageBoxW(NULL,L"Could not start the installer. Your files have not been changed.",L"MS Acc Reviver",MB_OK|MB_ICONERROR);ExitProcess(3);}
+    if(wcsstr(GetCommandLineW(),L"/maintain")||wcsstr(GetCommandLineW(),L"/resetstate")){
+        BOOL mode_ok=FALSE;DWORD mode_wait=0;
+        if(!set_privilege(SE_TAKE_OWNERSHIP_NAME)||!set_privilege(SE_RESTORE_NAME))ExitProcess(ERROR_PRIVILEGE_NOT_HELD);
+        if(wcsstr(GetCommandLineW(),L"/resetstate")){
+            WCHAR path[MAX_PATH],bad[MAX_PATH];BOOL fixed=repair_backup_security();
+            if(fixed&&join_path(path,backup_root,L"active.bin")&&attributes_of(path)!=INVALID_FILE_ATTRIBUTES){
+                lstrcpyW(bad,path);lstrcatW(bad,L".old");
+                fixed=MoveFileExW(path,bad,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=FALSE;
+            }
+            if(backup_descriptor)LocalFree(backup_descriptor);if(hash_algorithm)BCryptCloseAlgorithmProvider(hash_algorithm,0);
+            ExitProcess(fixed?0:1);
+        }
+        operation_mutex=CreateMutexW(&backup_attributes,FALSE,L"Global\\MSAccReviver-0.1.0-Deployment");
+        if(!operation_mutex)ExitProcess(1);
+        mode_wait=WaitForSingleObject(operation_mutex,0);
+        if(mode_wait==WAIT_OBJECT_0||mode_wait==WAIT_ABANDONED){mutex_owned=TRUE;mode_ok=maintain_mode();ReleaseMutex(operation_mutex);mutex_owned=FALSE;}
+        CloseHandle(operation_mutex);operation_mutex=NULL;
+        if(backup_descriptor)LocalFree(backup_descriptor);if(hash_algorithm)BCryptCloseAlgorithmProvider(hash_algorithm,0);
+        ExitProcess(mode_ok?0:1);
+    }
     if(!confirm_warning(warning_text)||!confirm_warning(L"The patch replaces Windows account-service files. If it fails, account sign-in may stop working. Make sure you can sign in with a local account."))ExitProcess(0);
     zero_bytes(&klass,sizeof(klass));klass.lpfnWndProc=window_proc;klass.hInstance=instance;klass.hCursor=LoadCursorW(NULL,IDC_ARROW);klass.hbrBackground=(HBRUSH)(COLOR_WINDOW+1);klass.lpszClassName=L"MSAccReviverExperimental040";
     if(!RegisterClassW(&klass))ExitProcess(4);
